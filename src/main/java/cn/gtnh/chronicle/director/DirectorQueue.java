@@ -15,8 +15,8 @@ final class DirectorQueue implements Closeable {
     final FileChannel lockFile;final FileLock lock;
     static final class MissingMediaTools extends IOException {private static final long serialVersionUID=1L;MissingMediaTools(IOException e){super(e.getMessage(),e);}}
     static final class Ticket {
-        final JobSpec spec;final Path copy,film,media,folder;final String preset;final int duration;volatile String stage="打开回放";volatile String warning="";
-        Ticket(JobSpec s,Path folder,Path media,String preset,int duration){spec=s;this.folder=folder;this.media=media;this.preset=preset;this.duration=duration;copy=folder.resolve("scene.mcpr");film=folder.resolve("clip.mp4");}
+        final JobSpec spec;final Path copy,film,wav,media,folder;final String preset;final int duration;volatile String stage="打开回放";volatile String warning="";volatile Map<String,Object> audioEvidence=Collections.emptyMap();
+        Ticket(JobSpec s,Path folder,Path media,String preset,int duration){spec=s;this.folder=folder;this.media=media;this.preset=preset;this.duration=duration;copy=folder.resolve("scene.mcpr");film=folder.resolve("clip.mp4");wav=s.gameAudio?folder.resolve("clip.wav"):null;}
     }
     DirectorQueue(Path instance)throws IOException{
         this.instance=instance.toRealPath();root=dirs(this.instance,"gtnh-chronicle/director");
@@ -67,10 +67,43 @@ final class DirectorQueue implements Closeable {
             for(Path p:files){String id=id(p);if(id==null)continue;
                 Path result=status.resolve(id+".json");boolean terminal=false;
                 try{String state=String.valueOf(Json.map(Json.parse(read(result,65536))).get("state"));terminal=Arrays.asList("succeeded","failed","cancelled","interrupted").contains(state);}catch(Exception ignored){}
+                if(!terminal && recoverPair(id))terminal=true;
                 if(!terminal)info(id,"interrupted","客户端上次未正常结束。为避免重复导出，不会自动重跑；可检查结果后重试。",null);
                 retire(id);
             }
         }
+    }
+    // A crash can fall between the directory rename and writing status. An unguessable
+    // private receipt ties the verified pair to this exact publication without confusing
+    // an unrelated directory for a successful export or rendering a job twice.
+    boolean recoverPair(String id)throws IOException{
+        Path owned=work.resolve(id),intent=owned.resolve("publish.json"),pair=out.resolve(id);
+        if(!Files.isDirectory(owned,NOFOLLOW_LINKS)||!owned.equals(owned.toRealPath())||
+            !Files.isRegularFile(owned.resolve(".director-owner"),NOFOLLOW_LINKS)||!id.equals(read(owned.resolve(".director-owner"),64))||
+            !Files.isRegularFile(intent,NOFOLLOW_LINKS)||!Files.isDirectory(pair,NOFOLLOW_LINKS)||!pair.equals(pair.toRealPath())||
+            Files.exists(owned.resolve("verified-pair"),NOFOLLOW_LINKS))return false;
+        Path token=pair.resolve(".director-receipt");
+        if(!Files.isRegularFile(token,NOFOLLOW_LINKS)||!Files.isRegularFile(pair.resolve("game.wav"),NOFOLLOW_LINKS)||
+            !Files.isRegularFile(pair.resolve("clip.mp4"),NOFOLLOW_LINKS))return false;
+        Map<String,Object> data;
+        try{
+            data=Json.map(Json.parse(read(intent,65536)));
+            if(!id.equals(data.get("id"))||!"succeeded".equals(data.get("state"))||!read(token,64).equals(data.remove("nonce"))||
+                !("replay_videos/chronicle/"+id+"/clip.mp4").equals(data.get("output"))||
+                !("replay_videos/chronicle/"+id+"/game.wav").equals(data.get("audioOutput"))||
+                Files.size(pair.resolve("clip.mp4"))!=((Number)Json.map(data.get("video")).get("bytes")).longValue()||
+                Files.size(pair.resolve("game.wav"))!=((Number)Json.map(data.get("audio")).get("wavBytes")).longValue())return false;
+        }catch(IllegalArgumentException|ClassCastException|NullPointerException bad){return false;}
+        write(status.resolve(id+".json"),data);
+        try{onSharing(()->Files.deleteIfExists(token));}catch(IOException ignored){}
+        return true;
+    }
+    private static String addVisualWarning(Ticket t,String msg,Map<String,Object> details){
+        if(t.warning.isEmpty())return msg;
+        details.put("visualWarning",t.warning);
+        return msg+("terrain_probe_unavailable".equals(t.warning)?" 未能检测区块网格队列；请查看首、中、末帧。":
+            "terrain_no_visible_geometry".equals(t.warning)?" 预热时无可见区块几何；请先查看首帧是否为空画面。":
+            " 区块网格预热未完全稳定；请先查看首、中、末帧。");
     }
     static String id(Path file){String fn=file.getFileName().toString();if(fn.length()!=41||!fn.endsWith(".json"))return null;String id=fn.substring(0,36);return JobSpec.idOk(id)?id:null;}
     private static long stamp(Path p){try{return Files.getLastModifiedTime(p,NOFOLLOW_LINKS).toMillis();}catch(IOException e){return Long.MAX_VALUE;}}
@@ -98,7 +131,7 @@ final class DirectorQueue implements Closeable {
                 Path replayRoot=instance.resolve("replay_recordings");if(!Files.isDirectory(replayRoot,NOFOLLOW_LINKS)||!replayRoot.equals(replayRoot.toRealPath()))throw new IOException("找不到安全的 replay_recordings 目录");
                 stage="校验原录像";
                 Path input=replayRoot.resolve(j.replay);if(!input.normalize().getParent().equals(replayRoot)||!input.equals(input.toRealPath()))throw new IOException("回放不存在或不是直接的普通文件");
-                Path film=out.resolve(id+".mp4");if(Files.exists(film,NOFOLLOW_LINKS))throw new IOException("该任务的成片已存在，不覆盖原文件");
+                Path film=out.resolve(id+".mp4");if(Files.exists(film,NOFOLLOW_LINKS)||Files.exists(out.resolve(id),NOFOLLOW_LINKS))throw new IOException("该任务的成片已存在，不覆盖原文件");
                 stage="准备回放工作副本";
                 Path folder=work.resolve(id);Files.createDirectory(folder);Files.write(folder.resolve(".director-owner"),id.getBytes(StandardCharsets.US_ASCII),StandardOpenOption.CREATE_NEW);
                 Path copy=folder.resolve("scene.mcpr");String name=Archive.prepare(input,copy,j,new Archive.Stop(){
@@ -108,6 +141,11 @@ final class DirectorQueue implements Closeable {
                 });
                 int duration=Archive.duration(copy,name,j.fps);
                 long estimate=128L*1024*1024+(long)(j.mbps*125000.0*(duration/1000.0)*1.25);
+                if(j.gameAudio){
+                    // Private silent render + verified stream copy, capture WAV + AAC and workspace headroom.
+                    estimate=estimate*2+(long)(duration+1000)*216;
+                    if(!Files.getFileStore(folder).equals(Files.getFileStore(out)))throw new IOException("有声导出需要工作区与输出目录位于同一文件系统，以便一次发布视频和 WAV");
+                }
                 if(Files.getFileStore(folder).getUsableSpace()<estimate)throw new IOException("剩余空间低于本镜头预计编码用量");
                 if(cancelled(id))throw new InterruptedIOException("准备期间已取消");
                 info(id,"preparing","镜头已就绪，等待已启用的游戏主菜单。",Json.obj("durationMs",duration));
@@ -122,19 +160,45 @@ final class DirectorQueue implements Closeable {
     }
     void success(Ticket t)throws Exception{
         String id=t.spec.id;if(cancelled(id)){terminal(id,new InterruptedIOException("已取消，未发布该镜头"));return;}
-        t.stage="校验成片";Map<String,Object> proof=Media.verify(t.media,t.film,t.spec,t.duration);
-        if(cancelled(id)){terminal(id,new InterruptedIOException("验收期间已取消，未发布"));return;}
-        Path target=out.resolve(id+".mp4");if(Files.exists(target,NOFOLLOW_LINKS))throw new IOException("输出已存在，拒绝覆盖");
-        t.stage="发布成片";onSharing(()->Files.move(t.film,target));t.stage="写入任务状态";
-        Map<String,Object> details=Json.obj("output","replay_videos/chronicle/"+id+".mp4","video",proof);
-        String msg="已核对 MP4 的 H.264 视频轨、尺寸、时长和帧数。";
-        if(!t.warning.isEmpty()){
-            details.put("visualWarning",t.warning);
-            msg+="terrain_probe_unavailable".equals(t.warning)?" 未能检测区块网格队列；请查看首、中、末帧。":
-                 "terrain_no_visible_geometry".equals(t.warning)?" 预热时无可见区块几何；请先查看首帧是否为空画面。":
-                 " 区块网格预热未完全稳定；请先查看首、中、末帧。";
+        Media.Stop stop=()->cancelled(id);
+        Path target;String msg;Map<String,Object> details;
+        if(t.spec.gameAudio){
+            t.stage="校验游戏声音并混流";
+            info(id,"rendering","画面渲染已结束，正在校验游戏声音并混入成片。",Json.obj("audioPhase","mux"));
+            Path pair=Files.createDirectory(t.folder.resolve("verified-pair"));
+            Media.Result proof=Media.mux(t.media,t.film,t.wav,pair.resolve("clip.mp4"),t.spec,t.duration,stop);
+            onSharing(()->Files.move(t.wav,pair.resolve("game.wav")));
+            target=out.resolve(id);
+            details=Json.obj("output","replay_videos/chronicle/"+id+"/clip.mp4","video",proof.video,"audioOutput","replay_videos/chronicle/"+id+"/game.wav","audio",proof.audio);
+            if(!t.audioEvidence.isEmpty())details.put("captureEvidence",t.audioEvidence);
+            msg="已核对视频帧数、AAC 双声道音轨与 WAV 采样时长。";
+            if(Boolean.TRUE.equals(proof.audio.get("silent")))msg+=" 本镜头的 WAV 全为静音，请检查场景和游戏音量。";
+            msg=addVisualWarning(t,msg,details);
+            String nonce=UUID.randomUUID().toString();
+            Files.write(pair.resolve(".director-receipt"),nonce.getBytes(StandardCharsets.US_ASCII),StandardOpenOption.CREATE_NEW);
+            Map<String,Object> intent=Json.obj("id",id,"state","succeeded","message",msg,"updatedMs",System.currentTimeMillis(),"nonce",nonce);
+            intent.putAll(details);write(t.folder.resolve("publish.json"),intent);
+            t.stage="发布成片与 WAV";Media.check(stop);
+            if(Files.exists(target,NOFOLLOW_LINKS)||Files.exists(out.resolve(id+".mp4"),NOFOLLOW_LINKS))throw new IOException("输出已存在，拒绝覆盖");
+            // NTFS/ext4: both files are already finished inside this private directory. Reveal them by one
+            // same-volume rename, never a sequence of per-file copies; refuse providers without atomic rename.
+            onSharing(()->{Media.check(stop);if(Files.exists(target,NOFOLLOW_LINKS))throw new FileAlreadyExistsException(target.toString());
+                Files.move(pair,target,StandardCopyOption.ATOMIC_MOVE);});
+        }else{
+            t.stage="校验成片";Map<String,Object> proof=Media.verify(t.media,t.film,t.spec,t.duration,stop);
+            Media.check(stop);target=out.resolve(id+".mp4");
+            if(Files.exists(target,NOFOLLOW_LINKS)||Files.exists(out.resolve(id),NOFOLLOW_LINKS))throw new IOException("输出已存在，拒绝覆盖");
+            t.stage="发布成片";onSharing(()->{Media.check(stop);Files.move(t.film,target);});
+            details=Json.obj("output","replay_videos/chronicle/"+id+".mp4","video",proof);
+            msg=addVisualWarning(t,"已核对 MP4 的 H.264 视频轨、尺寸、时长和帧数。",details);
         }
-        info(id,"succeeded",msg,details);
+        t.stage="写入任务状态";
+        try{info(id,"succeeded",msg,details);}catch(IOException err){
+            if(!t.spec.gameAudio)throw err;
+            // The verified bundle is committed. Retain intent and running receipt for recovery; never label it failed.
+            System.err.println("[Chronicle Director] Audio export published; terminal receipt will be recovered on restart.");return;
+        }
+        if(t.spec.gameAudio)try{onSharing(()->Files.deleteIfExists(target.resolve(".director-receipt")));}catch(IOException ignored){}
         // Proof and terminal status have committed. A cleanup error must never turn a verified success into failure.
         try{retire(id);}catch(IOException cleanup){System.err.println("[Chronicle Director] Completed export; cleanup will be retried on restart.");}
     }
@@ -159,6 +223,8 @@ final class DirectorQueue implements Closeable {
         IOException denied=null;
         for(Throwable cause=e;cause!=null;cause=cause.getCause())if(cause instanceof IOException && sharing((IOException)cause)){denied=(IOException)cause;break;}
         if(denied!=null){code="file_access_denied";m=stage+"："+location(denied)+"被拒绝访问。请关闭占用该文件的程序，确认实例目录可读写后再试。";}
+        else if(m!=null&&m.startsWith("game_audio: ")){code="audio_capture_failed";m=m.substring("game_audio: ".length());}
+        else if(e instanceof Media.AudioError){code=((Media.AudioError)e).code;}
         else if(e instanceof StartupGate.Failure){code=((StartupGate.Failure)e).code;}
         else if(e instanceof NoSuchFileException){code="missing_local_file";m="指定回放或其本地工作文件不存在。请刷新录像列表后重新提交。";}
         else if(m!=null){

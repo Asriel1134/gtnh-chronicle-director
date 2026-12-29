@@ -137,4 +137,4 @@ py -3 tools\shots.py assemble "$game\replay_videos\chronicle" "Steam-film.mp4" "
 py -3 tools\shots.py assemble "$game\replay_videos\chronicle" "Steam-custom-film.mp4" "final-id-one.mp4" "final-id-two.mp4" --transition fade --subtitles captions.json --srt-out Steam-custom-film.srt
 ~~~
 
-字幕写入 MP4 的标准可选 mov_text 字幕轨（无需依赖某个外部字体），可同时输出标准 UTF-8 SRT，而不是烧录在像素上。支持中文；播放器需要开启字幕，实际显示字形由播放器/系统字体决定。如果播放器不支持 mp4 内嵌文本，可导入 SRT。成片默认无音轨，不添加音乐。
+字幕写入 MP4 的标准可选 mov_text 字幕轨（无需依赖某个外部字体），可同时输出标准 UTF-8 SRT，而不是烧录在像素上。支持中文；播放器需要开启字幕，实际显示字形由播放器/系统字体决定。如果播放器不支持 mp4 内嵌文本，可导入 SRT。拼接保留输入片段的游戏音轨；全无音轨的输入不添加声音。详见[游戏音轨指南](AUDIO.md)。

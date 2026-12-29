@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+import wave
 
 MAX_JSON = 2 * 1024 * 1024
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
@@ -125,7 +126,9 @@ def validate_spec(spec, preview=False):
                 fail("相邻曲线机位不能重合")
             prev_position=frame["position"]
     settings = spec.get("render", DEFAULT_RENDER.copy())
-    check_keys(settings, VIDEO_SETTINGS, VIDEO_SETTINGS, "render")
+    check_keys(settings, VIDEO_SETTINGS | {"audio"}, VIDEO_SETTINGS, "render")
+    if settings.get("audio", "off") not in ("off", "game"):
+        fail("render.audio 仅支持 off（无音轨）或 game（游戏音效）")
     for k, lo, hi in (("width", 320, 3840), ("height", 180, 2160), ("mbps", 1, 100), ("fps", 24, 60)):
         integer(settings[k], lo, hi, k)
     if settings["fps"] not in FPS or settings["width"] % 2 or settings["height"] % 2:
@@ -133,7 +136,7 @@ def validate_spec(spec, preview=False):
     if preview:
         scale = max(min(1.0, 854/settings["width"], 480/settings["height"]),
                     320/settings["width"], 180/settings["height"])
-        settings = {"width": max(320, int(settings["width"] * scale) // 2 * 2),
+        settings = {**settings, "width": max(320, int(settings["width"] * scale) // 2 * 2),
                     "height": max(180, int(settings["height"] * scale) // 2 * 2),
                     "fps": min(settings["fps"], 30), "mbps": min(settings["mbps"], 3)}
     if "keyframes" in spec and spec["keyframes"][-1]["t"] * settings["fps"] < 1000:
@@ -447,7 +450,7 @@ class Queue:
             for kind in ("pending", "running", "history", "status", "cancel"):
                 if self.path(kind, spec["id"]).exists():
                     fail("任务 ID 已使用；请创建新 ID")
-            if self.output(spec["id"]).exists():
+            if self.output(spec["id"]).exists() or self.game_dir(spec["id"]).exists():
                 fail("输出已存在；请创建新 ID")
         # Choose strictly increasing timestamps so the bridge's mtime + UUID sort preserves
         # order, including on filesystems with coarse timestamp precision.
@@ -480,11 +483,33 @@ class Queue:
         del spec["id"]
         return self.submit([spec], preview)[0]
 
-    def output(self, identifier):
+    def output(self, identifier, *, audio_mode="off"):
+        if audio_mode == "game":
+            return child(self.game_dir(identifier), "clip.mp4")
+        if audio_mode != "off":
+            fail("未知音轨模式")
         folder = child(self.instance, "replay_videos", True)
         output = child(folder, "chronicle", True)
         path = child(output, job_id(identifier) + ".mp4")
         return path
+
+    def game_dir(self, identifier):
+        root = child(child(self.instance, "replay_videos", True), "chronicle", True)
+        return child(root, job_id(identifier), True)
+
+    def outputs(self, identifier):
+        spec = self.request(identifier)
+        status = self.status(identifier)
+        if status.get("state") != "succeeded":
+            fail("有效输出尚未产生")
+        mode = spec["render"].get("audio", "off")
+        video = self.output(identifier, audio_mode=mode)
+        if status.get("output") != video.relative_to(self.instance).as_posix() or not video.is_file() or not video.stat().st_size:
+            fail("视频未通过路径与文件检查")
+        result = {"path": str(video), "size": video.stat().st_size, "audioMode": mode}
+        if mode == "game":
+            result.update(checked_audio(self, spec, status))
+        return result
 
     def wait(self, identifier, timeout=0, interval=1.5, callback=None):
         deadline = time.monotonic() + timeout if timeout else None
@@ -526,6 +551,33 @@ class Queue:
                 "note": "仅检查本地文件；不代表游戏已启动、ABI 已确认或 GPU/编码器可工作。"}
 
 
+def checked_audio(queue, spec, status):
+    """The filename and proof must match this immutable request, not an arbitrary path in JSON."""
+    wav = child(queue.game_dir(spec["id"]), "game.wav")
+    proof = status.get("audio")
+    if not isinstance(proof, dict) or status.get("audioOutput") != wav.relative_to(queue.instance).as_posix() or not wav.is_file():
+        fail("带声音的任务缺少已验收的独立 WAV")
+    frames = proof.get("sampleFrames")
+    if (proof.get("codec") != "aac" or proof.get("sampleRate") != 48000 or proof.get("channels") != 2
+            or type(proof.get("silent")) is not bool or type(frames) is not int or not 0 < frames <= 601 * 48000
+            or type(proof.get("wavBytes")) is not int or wav.stat().st_size != proof["wavBytes"]):
+        fail("游戏音轨验收参数无效")
+    video = status.get("video", {})
+    if (not isinstance(video, dict) or type(video.get("frames")) is not int or
+            abs(frames * spec["render"]["fps"] - video["frames"] * 48000) > spec["render"]["fps"]):
+        fail("音轨采样数与实际渲染视频帧数不匹配")
+    try:
+        with wave.open(str(wav), "rb") as f:
+            if (f.getnchannels(), f.getsampwidth(), f.getframerate(), f.getnframes(), f.getcomptype()) != (2, 2, 48000, frames, "NONE"):
+                fail("独立 WAV 与验收证明不符")
+            f.setpos(frames-1)
+            if len(f.readframes(1)) != 4:
+                fail("独立 WAV 不完整")
+    except (wave.Error, EOFError) as exc:
+        fail(f"独立 WAV 格式无效：{exc}")
+    return {"wav": str(wav), "audio": proof}
+
+
 def direct_spec(args):
     if args.job:
         if args.replay or args.preset or args.keyframes or args.label or args.interpolation:
@@ -547,8 +599,8 @@ def direct_spec(args):
         fail("任务必须为 JSON 对象")
     # CLI render flags override preset spec; absent flags leave values untouched.
     settings = spec.get("render", DEFAULT_RENDER.copy())
-    for key in VIDEO_SETTINGS:
-        value = getattr(args, key)
+    for key in VIDEO_SETTINGS | {"audio"}:
+        value = getattr(args, key, None)
         if value is not None:
             if not isinstance(settings, dict):
                 fail("render 必须为对象")
@@ -574,6 +626,7 @@ def parser():
         sp.add_argument("--keyframes", help="关键帧数组 JSON 文件")
         sp.add_argument("--label")
         sp.add_argument("--interpolation",choices=["linear","cubic-spline","catmull-rom-spline"])
+        sp.add_argument("--audio", choices=("off", "game"), help="off=无音轨；game=导出游戏音效及独立 WAV")
         for field in sorted(VIDEO_SETTINGS):
             sp.add_argument("--" + field, type=int)
     bp = sub.add_parser("batch")
@@ -635,11 +688,7 @@ def main(argv=None):
         elif cmd == "presets":
             result = queue.presets(args.replay)
         elif cmd == "output":
-            status = queue.status(args.id)
-            path = queue.output(args.id)
-            if status.get("state") != "succeeded" or not path.is_file() or path.stat().st_size <= 0:
-                fail("有效输出尚未产生")
-            result = {"path": str(path), "size": path.stat().st_size}
+            result = queue.outputs(args.id)
         elif cmd == "diagnose":
             result = queue.diagnose()
         out(result)

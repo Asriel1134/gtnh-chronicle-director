@@ -25,6 +25,7 @@ class Console(ttk.Frame):
         self.replay = tk.StringVar()
         self.preset = tk.StringVar()
         self.label = tk.StringVar()
+        self.game_audio = tk.BooleanVar(value=False)
         self.jsonpath = tk.StringVar()
         self.settings = {k: tk.StringVar(value=str(v)) for k, v in DEFAULT_RENDER.items()}
         self.armed_text = tk.StringVar(value="未连接")
@@ -79,12 +80,13 @@ class Console(ttk.Frame):
             else:
                 control = ttk.Entry(resolution, textvariable=self.settings[field], width=8)
             control.grid(row=0, column=col*2+1, padx=(0,16))
+        ttk.Checkbutton(resolution, text="导出游戏音效（MP4 + WAV）", variable=self.game_audio).grid(row=0, column=8, sticky="w")
         actions = ttk.Frame(preset_panel)
         actions.grid(row=4, column=0, columnspan=3, sticky="e")
         ttk.Button(actions, text="生成低清预览", command=lambda:self.submit_preset(True)).pack(side="left", padx=4)
         ttk.Button(actions, text="提交正式渲染", command=lambda:self.submit_preset(False)).pack(side="left")
         json_panel.columnconfigure(0, weight=1)
-        ttk.Label(json_panel, text="导入或编辑完整镜头 JSON（位置、角度、时间轴、渲染参数）。").grid(row=0,column=0,columnspan=2,sticky="w",pady=(0,8))
+        ttk.Label(json_panel, text="导入或编辑镜头 JSON。每个镜头独立设置音轨：render.audio = \"game\" 或 \"off\"。").grid(row=0,column=0,columnspan=2,sticky="w",pady=(0,8))
         ttk.Entry(json_panel, textvariable=self.jsonpath, state="readonly").grid(row=1,column=0,sticky="ew")
         ttk.Button(json_panel,text="打开 JSON…",command=self.open_json).grid(row=1,column=1,padx=8)
         self.editor=tk.Text(json_panel,height=6,wrap="none",font=("Consolas",10),undo=True)
@@ -115,6 +117,8 @@ class Console(ttk.Frame):
         row=ttk.Frame(self)
         row.grid(row=4,column=0,sticky="ew",pady=(8,0))
         ttk.Button(row,text="查看输出",command=self.open_output).pack(side="left")
+        self.wav_button=ttk.Button(row,text="打开音轨 WAV",command=lambda:self.open_output(audio=True),state="disabled")
+        self.wav_button.pack(side="left",padx=4)
         ttk.Button(row,text="复制 ID",command=self.copy_id).pack(side="left",padx=4)
         ttk.Button(row,text="载入任务",command=self.load_selected).pack(side="left")
         ttk.Button(row,text="取消选中",command=self.cancel).pack(side="right")
@@ -246,6 +250,7 @@ class Console(ttk.Frame):
             for identifier in selected:
                 if self.table.exists(identifier):
                     self.table.selection_add(identifier)
+            self.show_selected()
         except (DirectorError,OSError) as e:
             self.note.set(f"读取队列失败：{e}")
 
@@ -270,6 +275,8 @@ class Console(ttk.Frame):
             return
         try:
             spec={"replay":self.replay.get(),"preset":self.preset.get(),"render":{k:int(v.get()) for k,v in self.settings.items()}}
+            if self.game_audio.get():
+                spec["render"]["audio"]="game"
             if self.label.get().strip():
                 spec["label"]=self.label.get()
         except ValueError:
@@ -377,10 +384,18 @@ class Console(ttk.Frame):
 
     def show_selected(self,event=None):
         selected=self.table.selection()
+        self.wav_button.state(["disabled"])
+        if not selected:
+            self.details.set("")
+            return
         if selected:
             try:
                 status=self.queue.status(selected[0])
-                self.details.set(selected[0]+"  •  "+str(status.get("message","")))
+                note = str(status.get("message",""))
+                if status.get("state")=="succeeded" and isinstance(status.get("audio"), dict) and status.get("audioOutput"):
+                    self.wav_button.state(["!disabled"])
+                    note += " · " + ("音轨已生成，本段音效为静默" if status["audio"].get("silent") else "游戏音效 · 独立 WAV 可用")
+                self.details.set(selected[0]+"  •  "+note)
             except (DirectorError,OSError) as e:
                 self.details.set(str(e))
 
@@ -403,18 +418,19 @@ class Console(ttk.Frame):
         if selected:
             self.run(lambda:q.retry(selected),lambda i:self.submitted([i]))
 
-    def open_output(self):
+    def open_output(self, audio=False):
         q=self.require_queue()
         selected=self.selected() if q else None
         if selected:
             try:
-                path=q.output(selected)
-                if q.status(selected)["state"]!="succeeded" or not path.is_file() or not path.stat().st_size:
-                    raise DirectorError("有效输出尚未产生")
+                outputs=q.outputs(selected)
+                if audio and "wav" not in outputs:
+                    raise DirectorError("此任务按无音轨模式渲染。要获得 WAV，请启用游戏音效后提交新任务。")
+                path=Path(outputs["wav" if audio else "path"])
                 if os.name=="nt":
                     os.startfile(str(path))
                 else:
-                    messagebox.showinfo("视频文件", str(path),parent=self.parent)
+                    messagebox.showinfo("音轨文件" if audio else "视频文件", str(path),parent=self.parent)
             except (DirectorError,OSError) as e:
                 self.error(e)
 

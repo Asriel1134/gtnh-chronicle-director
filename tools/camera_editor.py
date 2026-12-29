@@ -76,6 +76,7 @@ def edit_camera(parent,spec,on_saved):
     model=copy.deepcopy(spec) if spec and 'keyframes' in spec else new_spec()
     model.pop('id',None); frames=model['keyframes']
     selected=[0]; drag=[None]; panels=[]; form={}; replay=tk.StringVar(value=model.get('replay',''))
+    audio=tk.BooleanVar(value=isinstance(model.get('render'),dict) and model['render'].get('audio')=='game')
     curve=tk.StringVar(value=model.get('interpolation','linear')); note=tk.StringVar(value="点选或拖动机位。图中是投影控制点，不包含游戏地形、遮挡或真实光照。")
     wrap=ttk.Frame(window,padding=14);wrap.pack(fill='both',expand=True);wrap.columnconfigure(0,weight=3);wrap.columnconfigure(1,weight=1);wrap.rowconfigure(1,weight=1)
     head=ttk.Frame(wrap);head.grid(row=0,column=0,columnspan=2,sticky='ew',pady=(0,8));head.columnconfigure(1,weight=1)
@@ -143,7 +144,12 @@ def edit_camera(parent,spec,on_saved):
         if len(trg)!=3 or any(not math.isfinite(x) for x in trg):raise ValueError('需要 3 个有限坐标')
         f=read_frame();r=look_at(f['position'],trg,f['rotation'][0]);form['yaw'].set(r[0]);form['pitch'].set(r[1]);apply()
     def save():
-        apply();model['replay']=replay.get().strip();model['interpolation']=curve.get();result=validated(model)
+        apply();model['replay']=replay.get().strip();model['interpolation']=curve.get()
+        settings=model.setdefault('render',dict(DEFAULT_RENDER))
+        if not isinstance(settings,dict):raise DirectorError('render 必须为 JSON 对象')
+        if audio.get():settings['audio']='game'
+        else:settings.pop('audio',None)
+        result=validated(model)
         on_saved(result);window.destroy()
     def action(fn):
         def go():
@@ -151,6 +157,7 @@ def edit_camera(parent,spec,on_saved):
             except (ValueError,KeyError,IndexError,TypeError) as e:messagebox.showerror('未应用此更改',str(e),parent=window)
         return go
     for r,(txt,fn) in enumerate([('应用数值',apply),('朝向目标…',aim),('在后面插入关键帧',add),('删除所选帧',remove)],10):ttk.Button(editor,text=txt,command=action(fn)).grid(row=r,column=0,columnspan=2,sticky='ew',pady=2)
+    ttk.Checkbutton(editor,text='导出游戏音效（MP4 + WAV）',variable=audio).grid(row=14,column=0,columnspan=2,sticky='w',pady=(6,0))
     foot=ttk.Frame(wrap);foot.grid(row=2,column=0,columnspan=2,sticky='ew',pady=(8,0));ttk.Label(foot,textvariable=note,wraplength=570).pack(side='left',fill='x',expand=True)
     ttk.Button(foot,text='返回任务草稿',command=action(save)).pack(side='right');ttk.Button(foot,text='放弃',command=window.destroy).pack(side='right',padx=6)
     refresh_fields();draw();return window

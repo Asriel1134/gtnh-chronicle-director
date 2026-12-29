@@ -61,12 +61,12 @@ final class ReplayAdapter {
      * ticks so its network manager can process FML login and install the world and camera.
      */
     static Session open(Path copy, String preset, Path output, Path ffmpeg,
-                        int width, int height, int fps, int mbps, Watch watch) throws Exception {
+                        int width, int height, int fps, int mbps, Path wav, Watch watch) throws Exception {
         if (!healthy || active != null) throw new IOException("Client not ready for another render");
         checkInputs(copy, preset, output, ffmpeg, width, height, fps, mbps);
         requireClientThread();
         checkCancel(watch);
-        Session session = new Session(output, ffmpeg, width, height, fps, mbps, watch);
+        Session session = new Session(output, ffmpeg, width, height, fps, mbps, wav, watch);
         try {
             session.open(copy, preset);
             return session;
@@ -79,7 +79,9 @@ final class ReplayAdapter {
     }
 
     static final class Session {
-        final Path output, ffmpeg;
+        final Path output, ffmpeg, wav;
+        GameSoundCapture capture;
+        Map<String,Object> audioEvidence=java.util.Collections.emptyMap();
         final int width, height, fps, mbps;
         final Watch watch;
         final Class<?> replayModClass, replayFileClass, handlerClass, senderClass, rendererClass, timelineClass;
@@ -102,8 +104,8 @@ final class ReplayAdapter {
         boolean attemptedStart, rendererReturned, closed;
         final StartupGate gate = new StartupGate();
 
-        Session(Path output, Path ffmpeg, int width, int height, int fps, int mbps, Watch watch) throws Exception {
-            this.output=output; this.ffmpeg=ffmpeg; this.width=width; this.height=height;
+        Session(Path output, Path ffmpeg, int width, int height, int fps, int mbps, Path wav, Watch watch) throws Exception {
+            this.wav=wav; this.output=output; this.ffmpeg=ffmpeg; this.width=width; this.height=height;
             this.fps=fps; this.mbps=mbps; this.watch=watch;
             replayModClass = cls(BASE + "replay.ReplayModReplay");
             replayFileClass = cls(BASE + "replaystudio.replay.ReplayFile");
@@ -130,6 +132,7 @@ final class ReplayAdapter {
             display = method(mc.getClass(), cls("net.minecraft.client.gui.GuiScreen"),
                     "displayGuiScreen", "func_147108_a");
             snapshot = new ClientSnapshot(mc);
+            if(wav!=null) GameSoundCapture.requireReady(mc,snapshot.gains());
             final String[] compat = (String[]) invoke(rendererClass.getMethod("checkCompat"), null);
             if (compat != null) throw new IOException("ReplayMod reports incompatible render settings; inspect the client");
         }
@@ -352,6 +355,15 @@ final class ReplayAdapter {
                 if (!type.endsWith("$NoFFmpegException") && !type.endsWith("$FFmpegStartupException")) healthy = false;
                 throw e;
             }
+            if(wav!=null){
+                try {
+                    final Object property=invoke(timelineClass.getMethod("getProperty",String.class),timeline,"timestamp");
+                    final Method getValue=timelineClass.getMethod("getValue",cls(BASE+"replaystudio.pathing.property.Property"),long.class);
+                    capture=new GameSoundCapture(wav,ffmpeg,renderer,ownedHandler,mc,snapshot.gains(),expectedFrames,fps,
+                            at->((Number)value(getValue,timeline,property,at)).doubleValue());
+                    capture.install();
+                } catch(Exception|LinkageError e){throw GameSoundCapture.fail("无法接入游戏声音或视频帧时钟："+e.getMessage(),e);}
+            }
             active = new Active(renderer, rendererClass, watch, expectedFrames);
             watch.progress(0, expectedFrames);
             // renderVideo pumps its own GUI and MC tick loop. Do not call this
@@ -371,6 +383,7 @@ final class ReplayAdapter {
                 }
                 throw new IOException("ReplayMod renderer failed; restart the client before further jobs", e);
             }
+            if(capture!=null && capture.failure()!=null)throw GameSoundCapture.fail("音效捕获失败："+capture.failure().getMessage(),capture.failure());
             if (!complete || watch.cancelled() || active.cancelIssued) {
                 throw new InterruptedIOException("Render cancelled");
             }
@@ -389,6 +402,7 @@ final class ReplayAdapter {
             if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS) || Files.size(output) < 1024L) {
                 throw new IOException("No usable MP4 was written");
             }
+            if(capture!=null){capture.close(true);audioEvidence=capture.evidence();}
             watch.progress(done, total);
         }
 
@@ -397,6 +411,7 @@ final class ReplayAdapter {
             if (closed) return pending;
             closed=true;
             active = null;
+            if(capture!=null)try{capture.close(false);}catch(Exception e){pending=append(pending,e);}
             // Best-effort cancellation/encoder cleanup of our own renderer on
             // unexpected failure. If the process remains alive, no next job.
             if (renderer != null && !rendererReturned) {
@@ -691,6 +706,7 @@ final class ReplayAdapter {
             setLevel = method(settings.getClass(), new Class<?>[] {category, float.class}, "setSoundLevel", "func_151439_a");
             for (int i = 0; i < levels.length; i++) levels[i] = ((Number) invoke(getLevel, settings, categories[i])).floatValue();
         }
+        Map<Object,Float> gains(){Map<Object,Float> copy=new java.util.HashMap<>();for(int i=0;i<levels.length;i++)copy.put(categories[i],levels[i]);return copy;}
         boolean foreground(){
             try{return Boolean.TRUE.equals(invoke(cls("org.lwjgl.opengl.Display").getMethod("isActive"),null));}
             catch(Exception|LinkageError ignored){return true;}

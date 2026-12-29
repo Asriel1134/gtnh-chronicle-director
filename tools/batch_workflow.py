@@ -111,7 +111,7 @@ def published(queue,spec):
     identifier=spec["id"]
     for _ in range(3):
         occupied=any(queue.path(kind,identifier).exists() for kind in ("pending","running","history","status","cancel"))
-        occupied=occupied or queue.output(identifier).exists()
+        occupied=occupied or queue.output(identifier).exists() or queue.game_dir(identifier).exists()
         if not occupied:return False
         try:original=queue.request(identifier)
         except (FileNotFoundError,d.DirectorError):
@@ -160,10 +160,12 @@ def start(queue,playlist,receipt,mode,allow_low=False):
 
 
 def checked_success(queue,spec,status):
-    expected="replay_videos/chronicle/"+spec["id"]+".mp4"
+    mode = spec["render"].get("audio","off")
+    path = queue.output(spec["id"],audio_mode=mode)
+    expected=path.relative_to(queue.instance).as_posix()
     proof=status.get("video")
     if status.get("output")!=expected or not isinstance(proof,dict):d.fail("完成状态缺少 Java 视频验收证明")
-    path=queue.output(spec["id"]);render=spec["render"]
+    render=spec["render"]
     if (not path.is_file() or path.stat().st_size<256 or type(proof.get("bytes")) is not int or proof["bytes"]!=path.stat().st_size
             or any(type(proof.get(k)) is not int or proof[k]!=render[k] for k in ("width","height","fps"))
             or type(proof.get("frames")) is not int or proof["frames"]<1
@@ -172,6 +174,8 @@ def checked_success(queue,spec,status):
     if "keyframes" in spec:
         duration=spec["keyframes"][-1]["t"];fps=render["fps"]
         if abs(proof["durationSeconds"]-duration/1000)>1.55/fps or abs(proof["frames"]-(duration*fps//1000))>1:d.fail("成片时长或帧数与镜头不符")
+    if mode == "game":
+        d.checked_audio(queue,spec,status)
     return path
 
 
@@ -237,11 +241,12 @@ def sheet(queue,receipt,output,*,labels=None,frames=3,ffmpeg=None,ffprobe=None):
     chosen,paths=verified_inputs(queue,record,labels,False)
     ffmpeg,ffprobe=media_paths(queue,ffmpeg,ffprobe)
     verify_media(queue,chosen,paths,ffprobe)
-    index=shots.contact_sheet(ffmpeg,ffprobe,paths[0].parent,[p.name for p in paths],safe_path(output),per_clip=frames)
+    root, names = clip_names(queue,paths)
+    index=shots.contact_sheet(ffmpeg,ffprobe,root,names,safe_path(output),per_clip=frames)
     page=index.read_text(encoding="utf-8")
-    for i,(spec,clip) in enumerate(zip(chosen,paths),1):
+    for i,(spec,name) in enumerate(zip(chosen,names),1):
         title=f"{i:02d} · {spec['label']}"
-        page=page.replace("<h2>"+html.escape(clip.name)+"</h2>","<h2>"+html.escape(title)+"</h2><p>任务 "+spec["id"]+"</p>",1)
+        page=page.replace("<h2>"+html.escape(name)+"</h2>","<h2>"+html.escape(title)+"</h2><p>任务 "+spec["id"]+"</p>",1)
     index.write_text(page,encoding="utf-8")
     return {"page":str(index),"labels":[s["label"] for s in chosen]}
 
@@ -261,6 +266,11 @@ def check_review(review,chosen):
         if e.get("windowMs")!=[f[0]["replayMs"],f[-1]["replayMs"]]:d.fail("证据报告时间窗与正式镜头不一致")
 
 
+def clip_names(queue,paths):
+    root=d.child(d.child(queue.instance,"replay_videos",True),"chronicle",True)
+    return root,[p.relative_to(root).as_posix() for p in paths]
+
+
 def verify_media(queue,chosen,paths,ffprobe):
     for spec,path in zip(chosen,paths):
         state=queue.status(spec["id"])
@@ -268,6 +278,7 @@ def verify_media(queue,chosen,paths,ffprobe):
         checked_success(queue,spec,state)
         proof=state["video"]
         meta=shots.video_probe(ffprobe,path)
+        shots.check_game_track(meta,spec["render"].get("audio","off"))
         if (meta["width"]!=proof["width"] or meta["height"]!=proof["height"] or meta["codec_name"]!="h264"
                 or abs(meta["duration"]-proof["durationSeconds"])>0.01 or str(meta["nb_frames"])!=str(proof["frames"])):
             d.fail(f"当前视频与 Java 验收证明不一致：{spec['label']}")
@@ -281,8 +292,9 @@ def assemble(queue,receipt,output,*,labels=None,width=1920,height=1080,fps=30,tr
     check_review(review,chosen);ffmpeg,ffprobe=media_paths(queue,ffmpeg,ffprobe)
     verify_media(queue,chosen,paths,ffprobe)
     output=safe_path(output)
-    info=shots.assemble(ffmpeg,ffprobe,paths[0].parent,[p.name for p in paths],output,width=width,height=height,fps=fps,
-        transition=transition,fade_seconds=fade_seconds,subtitles=captions,review=review,
+    root,names=clip_names(queue,paths)
+    info=shots.assemble(ffmpeg,ffprobe,root,names,output,width=width,height=height,fps=fps,
+        transition=transition,fade_seconds=fade_seconds,subtitles=captions,review=review,verified_wav=True,
         labels=[s["label"] for s in chosen] if review else None,srt_out=safe_path(srt_out) if srt_out else None)
     return {**info,"output":str(output),"labels":[s["label"] for s in chosen]}
 

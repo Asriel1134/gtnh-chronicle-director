@@ -447,6 +447,7 @@ public final class BridgeContract {
         }
         archiveTests(Paths.get(args[0]));
         mediaTests(Paths.get(args[0]));
+        AudioExportContract.run(Paths.get(args[0]));
         startupTests();
         queueTests(Paths.get(args[0]).resolve("instance"),Paths.get(args[0]).resolve("example.mcpr"));
         System.out.println("bridge data checks: "+passed);

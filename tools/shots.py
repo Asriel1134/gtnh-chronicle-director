@@ -20,7 +20,7 @@ import zipfile
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from pathlib import Path
-from director import DirectorError, replay_name, validate_spec
+from director import DirectorError, UUID_PATTERN, replay_name, validate_spec
 
 MAX_EVENTS = 300_000
 MAX_ROW = 512 * 1024
@@ -495,7 +495,7 @@ def plan(events, archives, manual=None, *, duration=5000, lead=2000, limit=8, va
 
 
 
-def promote(source, labels, *, width, height, fps, mbps):
+def promote(source, labels, *, width, height, fps, mbps, audio=None):
     """Keep reviewed camera geometry and explicitly choose variants/order."""
     if source.stat().st_size > 2*1024*1024:
         raise PlanningError("播放清单过大")
@@ -510,7 +510,11 @@ def promote(source, labels, *, width, height, fps, mbps):
             raise PlanningError("播放清单存在不支持的或重复标签镜头")
         if "keyframes" not in shot:
             raise PlanningError("仅支持对具有精确关键帧的已预览候选进行正式画质转换")
-        promoted=dict(shot,render={"width":width,"height":height,"fps":fps,"mbps":mbps})
+        original = validate_spec(shot)
+        settings = {**original["render"], "width":width, "height":height, "fps":fps, "mbps":mbps}
+        if audio is not None:
+            settings["audio"] = audio
+        promoted=dict(shot,render=settings)
         promoted=validate_spec(promoted)
         promoted.pop("id",None)
         lookup[shot["label"]]=promoted
@@ -543,10 +547,13 @@ def run_media(argv, timeout):
 
 def video_probe(ffprobe, path, timeout=30):
     raw = run_media([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
-                     "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,duration,nb_frames:format=duration",
+                     "-show_entries", "stream=codec_type,codec_name,width,height,duration,nb_frames,sample_rate,channels,start_time:format=duration",
                      "-of", "json", "-i", str(path)], timeout)
     meta = strict_load(raw)
-    streams = meta.get("streams", [])
+    streams = [v for v in meta.get("streams", []) if v.get("codec_type") == "video"]
+    sounds = [v for v in meta.get("streams", []) if v.get("codec_type") == "audio"]
+    if len(sounds) > 1:
+        raise PlanningError(f"存在多个音轨，无法确定游戏音效：{path.name}")
     if len(streams) != 1:
         raise PlanningError(f"缺少视频流: {path.name}")
     stream = streams[0]
@@ -554,11 +561,44 @@ def video_probe(ffprobe, path, timeout=30):
         dur = float(stream.get("duration") or meta["format"]["duration"])
     except (ValueError, KeyError):
         raise PlanningError(f"无法确认视频长度: {path.name}")
-    if not math.isfinite(dur) or not 0.05 <= dur <= 7200:
+    if not math.isfinite(dur) or not 0 < dur <= 7200:
         raise PlanningError(f"视频长度超出允许范围: {path.name}")
     if not integer(stream.get("width"), 1, 7680) or not integer(stream.get("height"), 1, 4320):
         raise PlanningError(f"视频分辨率超出允许范围: {path.name}")
-    return {"duration": dur, **{k: stream.get(k) for k in ("codec_name", "width", "height", "nb_frames")}}
+    audio = None
+    if sounds:
+        sound = sounds[0]
+        try:
+            audio = {"codec":sound["codec_name"], "channels":int(sound["channels"]), "sampleRate":int(sound["sample_rate"]),
+                     "duration":float(sound["duration"]), "start":float(sound["start_time"])}
+        except (KeyError, ValueError, TypeError, OverflowError):
+            raise PlanningError(f"无法确认音轨参数：{path.name}")
+        if not (math.isfinite(audio["duration"]) and 0 < audio["duration"] <= 7201 and math.isfinite(audio["start"])
+                and 0 < audio["channels"] <= 8 and 8000 <= audio["sampleRate"] <= 192000):
+            raise PlanningError(f"音轨时长或格式无效：{path.name}")
+    return {"duration": dur, "audio":audio, **{k: stream.get(k) for k in ("codec_name", "width", "height", "nb_frames")}}
+
+
+def check_game_track(meta, mode):
+    sound = meta["audio"]
+    if mode == "off":
+        if sound is not None:
+            raise PlanningError("无音轨任务出现了意外音轨")
+    elif mode != "game" or not sound or (sound["codec"],sound["sampleRate"],sound["channels"]) != ("aac",48000,2):
+        raise PlanningError("应有的 48 kHz 立体声 AAC 音轨缺失或格式不符")
+    elif abs(sound["duration"] - meta["duration"]) > .025 or abs(sound["start"]) > .002:
+        raise PlanningError("音轨起点或时长与画面不一致")
+
+
+def clip_path(root, name):
+    # Only this exact Director game-mode subpath is an exception to the basename rule.
+    if isinstance(name, str) and "/" in name:
+        parts = name.split("/")
+        if len(parts) == 2 and UUID_PATTERN.fullmatch(parts[0]) and parts[1] == "clip.mp4":
+            ref = root.resolve(strict=True) / parts[0]
+            if not ref.is_symlink() and ref.resolve() == ref and ref.is_dir():
+                return safe_child(ref, "clip.mp4", ".mp4")
+    return safe_child(root, name, ".mp4")
 
 
 def check_clips(root, names, ffprobe):
@@ -566,8 +606,11 @@ def check_clips(root, names, ffprobe):
         raise PlanningError(f"一次只允许 1—{MAX_CLIPS} 段本地 MP4")
     clips = []
     for name in names:
-        path = safe_child(root, name, ".mp4")
-        clips.append((path, video_probe(ffprobe, path)))
+        path = clip_path(root, name)
+        meta = video_probe(ffprobe, path)
+        if "/" in name:
+            check_game_track(meta, "game")
+        clips.append((path, meta))
     if sum(meta["duration"] for _, meta in clips) > 7200:
         raise PlanningError("一次处理的视频总长度上限为两小时")
     return clips
@@ -595,7 +638,7 @@ def contact_sheet(ffmpeg, ffprobe, clips_dir, names, out, *, per_clip=3):
             if not dest.is_file() or dest.stat().st_size < 64:
                 raise PlanningError(f"画面抽取失败: {path.name} @ {ts:.3f}s")
             cards.append(f'<figure><img src="{name}" alt="ReplayMod 实际渲染画面"><figcaption>{ts:.2f}s</figcaption></figure>')
-        rows.append('<section><h2>'+html.escape(path.name)+'</h2><p>'+
+        rows.append('<section><h2>'+html.escape(names[index-1])+'</h2><p>'+
                     f'{meta["width"]}×{meta["height"]} · {meta["duration"]:.2f}s</p><div class="strip">'+"".join(cards)+"</div></section>")
     page = '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>镜头检视</title><style>body{font:15px system-ui,sans-serif;background:#fff;color:#191919;margin:32px auto;padding:0 24px;max-width:1440px}h1{font-size:25px}h2{font-size:17px;margin:0}section{border-top:1px solid #dedede;padding:20px 0}.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}figure{margin:0}img{display:block;width:100%;aspect-ratio:16/9;background:#111}figcaption,p{color:#505050;font-size:13px;margin:6px 0 14px}aside{background:#f5f5f5;padding:12px 16px;margin-bottom:20px}</style><h1>Chronicle 镜头检视</h1><aside>真实预览抽帧，仅用于检视。请确认取景、遮挡、穿模、光照、人物与事件位置，在正式渲染之前修改路径。抽帧不代表整段都无问题。</aside>'+"".join(rows)+'</html>'
     (out/"index.html").write_text(page, encoding="utf-8")
@@ -737,7 +780,7 @@ def probe_subtitles(ffprobe,path,expected):
     return len(expected)
 
 def assemble(ffmpeg, ffprobe, clips_dir, names, output, *, width=1920, height=1080, fps=30,
-             transition="cut",fade_seconds=.3,subtitles=None,review=None,labels=None,srt_out=None):
+             transition="cut",fade_seconds=.3,subtitles=None,review=None,labels=None,srt_out=None,verified_wav=False):
     clips = check_clips(clips_dir, names, ffprobe)
     if not all(integer(n, lo, hi) and n % 2 == 0 for n,lo,hi in ((width,320,3840),(height,180,2160))) or fps not in (24,25,30,48,50,60):
         raise PlanningError("分辨率须为允许范围内偶数，fps 为 24/25/30/48/50/60")
@@ -754,6 +797,17 @@ def assemble(ffmpeg, ffprobe, clips_dir, names, output, *, width=1920, height=10
     # Separate -i arguments, no user-controlled filter fragments or ffconcat scripts.
     args = [ffmpeg,"-hide_banner","-nostdin","-loglevel","error","-n"]
     filters = []
+    include_audio = any(meta["audio"] for _,meta in clips)
+    # Only receipt-based assembly opts into the verified, lossless game.wav.
+    # Standalone assembly consumes precisely the MP4s the operator named.
+    wavefiles = {}
+    if verified_wav:
+        for i, (path, meta) in enumerate(clips):
+            if meta["audio"]:
+                if "/" not in names[i]:
+                    raise PlanningError("已核验的音轨应位于独立任务目录内")
+                wavefiles[i] = safe_child(path.parent, "game.wav", ".wav")
+    wave_index = {i:len(clips)+j for j,i in enumerate(wavefiles)}
     for i,(path,_meta) in enumerate(clips):
         args.extend(["-protocol_whitelist","file","-f","mov","-enable_drefs","0","-use_absolute_path","0","-threads","2","-i",str(path)])
         filterchain=f"[{i}:v:0]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p"
@@ -767,8 +821,30 @@ def assemble(ffmpeg, ffprobe, clips_dir, names, output, *, width=1920, height=10
             if i>0: filterchain+=f",fade=t=in:st=0:d={fade:.6f}"
             if i<len(clips)-1: filterchain+=f",fade=t=out:st={max(0,normalized-fade):.6f}:d={fade:.6f}"
         filters.append(filterchain+f"[v{i}]")
+        if include_audio:
+            count = frame_count * 48000 // fps
+            sound = _meta["audio"]
+            if sound:
+                if abs(sound["start"]) > .025 or abs(sound["duration"] - _meta["duration"]) > .050:
+                    raise PlanningError(f"镜头音轨长度或起点异常，拒绝用静音掩盖缺失：{path.name}")
+                chain = (f"[{wave_index.get(i,i)}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                         f"apad=whole_len={count},atrim=end_sample={count}")
+            else:
+                # A mixed playlist intentionally has video-only shots. Keep later onsets in place.
+                chain = f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=end_sample={count}"
+            chain += ",asetpts=N/SR/TB"
+            if transition == "fade":
+                if i>0: chain += f",afade=t=in:st=0:d={fade:.6f}"
+                if i<len(clips)-1: chain += f",afade=t=out:st={max(0,normalized-fade):.6f}:d={fade:.6f}"
+            filters.append(chain+f"[a{i}]")
     filters.append("".join(f"[v{i}]" for i in range(len(clips)))+f"concat=n={len(clips)}:v=1:a=0[joined]")
     filters.append(f"[joined]settb=expr=1/{fps},setpts=N[out]")
+    for wav in wavefiles.values():
+        args.extend(["-protocol_whitelist","file","-f","wav","-i",str(wav)])
+    audio_args = ["-an"]
+    if include_audio:
+        filters.append("".join(f"[a{i}]" for i in range(len(clips)))+f"concat=n={len(clips)}:v=0:a=1[aout]")
+        audio_args = ["-map","[aout]","-c:a","aac","-b:a","192k","-ar","48000","-ac","2"]
     with tempfile.TemporaryDirectory(prefix=".chronicle-assembly-", dir=output.parent) as tmp:
         temp = Path(tmp)/"assembled.mp4"
         subtitle_args=[]
@@ -776,11 +852,11 @@ def assemble(ffmpeg, ffprobe, clips_dir, names, output, *, width=1920, height=10
             subtitle=Path(tmp)/"captions.srt"
             subtitle.write_text(srt_text(cues),encoding="utf-8")
             args.extend(["-protocol_whitelist","file","-f","srt","-i",str(subtitle)])
-            subtitle_args=["-map",f"{len(clips)}:s:0","-c:s","mov_text","-metadata:s:s:0","language=zho","-disposition:s:0","default"]
+            subtitle_args=["-map",f"{len(clips)+len(wavefiles)}:s:0","-c:s","mov_text","-metadata:s:s:0","language=zho","-disposition:s:0","default"]
         else:
             subtitle_args=["-sn"]
         run_media(args+["-filter_complex_threads","2","-filter_complex",";".join(filters),
-                        "-map","[out]","-an","-dn","-r",str(fps),"-fps_mode","cfr","-c:v","libx264",
+                        "-map","[out]",*audio_args,"-dn","-r",str(fps),"-fps_mode","cfr","-c:v","libx264",
                         "-preset","medium","-crf","18","-threads","4","-movflags","+faststart"]
                         +subtitle_args+[str(temp)],14_400)
         meta = video_probe(ffprobe,temp)
@@ -788,6 +864,9 @@ def assemble(ffmpeg, ffprobe, clips_dir, names, output, *, width=1920, height=10
         if (meta["width"] != width or meta["height"] != height or
                 abs(meta["duration"]-expected) > max(.10,2/fps) or int(meta.get("nb_frames") or "0") != sum(m["assemblyFrames"] for _,m in clips)):
             raise PlanningError("成片长度/尺寸与输入不符")
+        check_game_track(meta, "game" if include_audio else "off")
+        meta["losslessAudioInputs"] = [i+1 for i in wavefiles]
+        meta["silentInputClips"] = [i for i,(_,m) in enumerate(clips,1) if m["audio"] is None]
         meta["subtitleCues"]=probe_subtitles(ffprobe,temp,cues)
         meta["transition"]=transition
         # Atomically publish fully validated bytes, avoiding overwrite races.
@@ -815,6 +894,7 @@ def main(argv=None):
     p.add_argument("output", type=Path, help="新的播放清单 JSON")
     p.add_argument("--report", type=Path, help="新的证据/机位检视 JSON（默认 <output>.review.json）")
     p.add_argument("--calibration", type=Path, help="人工验证时间窗 JSON")
+    p.add_argument("--audio",choices=("off","game"),help="候选镜头音轨；默认无音轨")
     p.add_argument("--seconds", type=float, default=5)
     p.add_argument("--lead-seconds", type=float, default=2)
     p.add_argument("--limit", type=int, default=8)
@@ -830,8 +910,9 @@ def main(argv=None):
     x.add_argument("--height",type=int,default=1080)
     x.add_argument("--fps",type=int,default=60,choices=(24,25,30,48,50,60))
     x.add_argument("--mbps",type=int,default=20)
+    x.add_argument("--audio",choices=("off","game"),help="显式覆盖所选镜头的音轨；默认保留原设置")
     for command in ("sheet","assemble"):
-        x = sub.add_parser(command, help="生成真实抽帧检视页" if command=="sheet" else "拼接正式成片（无音轨）")
+        x = sub.add_parser(command, help="生成真实抽帧检视页" if command=="sheet" else "拼接正式成片（保留游戏音轨）")
         x.add_argument("clips_dir", type=Path)
         x.add_argument("output", type=Path)
         x.add_argument("clips", nargs="+")
@@ -860,6 +941,9 @@ def main(argv=None):
                                     duration=round(a.seconds*1000),lead=round(a.lead_seconds*1000),
                                     limit=a.limit,variants=a.variants,selections=a.seq,style=a.style,
                                     speed=(a.speed if a.speed is not None else (4 if a.style=="timelapse" else 1)))
+            if a.audio is not None:
+                for spec in playlist["shots"]:
+                    spec["render"]["audio"]=a.audio
             report["skippedMalformedRows"] = skipped
             report["unusableArchives"] = len(bad)
             rpath = a.report or a.output.with_name(a.output.name+".review.json")
@@ -869,7 +953,7 @@ def main(argv=None):
             write_new_json(a.output,playlist)
             print(f"候选镜头 {len(playlist['shots'])}，待实际 ReplayMod 预览；清单: {a.output}；证据: {rpath}")
         elif a.command=="promote":
-            result = promote(a.playlist,a.label,width=a.width,height=a.height,fps=a.fps,mbps=a.mbps)
+            result = promote(a.playlist,a.label,width=a.width,height=a.height,fps=a.fps,mbps=a.mbps,audio=a.audio)
             write_new_json(a.output,result)
             print(f"正式清单: {a.output} ({len(result['shots'])} 个显式选择的镜头)")
         elif a.command=="sheet":

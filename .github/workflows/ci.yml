@@ -38,6 +38,12 @@ jobs:
         run: python build_release.py
       - name: Native ReplayMod first-camera pose contract
         run: python tests/check_initial_pose.py --release-jar dist/*.jar
+      - name: Pinned Forge/ReplayMod audio capture ABI
+        run: python tests/check_audio_abi.py --release-jar dist/*.jar
+      - name: Offline sound mixer sample clock and spatial quality
+        run: python tests/check_offline_sound_mix.py --release-jar dist/*.jar
+      - name: Game audio interception and rendering integration
+        run: python tests/check_game_audio.py --release-jar dist/*.jar
       - name: Package distribution
         run: python package.py dist/*.jar release/ship
       - name: Validate publication assets and generate checksums
