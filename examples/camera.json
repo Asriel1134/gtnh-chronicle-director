@@ -1,0 +1,11 @@
+{
+  "schema": 1, "label": "示例-工坊门口", "replay":"Example-Workshop.mcpr",
+  "keyframes":[
+    {"t":0,"replayMs":8000,"position":[3.25,66.6,-4.0],"rotation":[26.2,8.5,0]},
+    {"t":1600,"replayMs":9600,"position":[1.8,66.5,-4.4],"rotation":[15.0,7.0,0]},
+    {"t":3200,"replayMs":11200,"position":[0.15,66.3,-4.5],"rotation":[2.0,6.3,0]},
+    {"t":5000,"replayMs":13000,"position":[-1.5,66.2,-4.4],"rotation":[-13.5,5.5,0]}
+  ],
+  "interpolation": "catmull-rom-spline",
+  "render":{"width":1920,"height":1080,"fps":60,"mbps":20}
+}

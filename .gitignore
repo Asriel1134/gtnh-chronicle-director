@@ -1,0 +1,22 @@
+.gradle/
+build/
+dist/
+logs/
+run/
+__pycache__/
+*.pyc
+*.tmp
+*.log
+
+# Local game data and credentials (never commit).
+/.env
+/.env.*
+*.key
+*.pem
+*.mcpr
+*.mp4
+/replay_recordings/
+/replay_videos/
+/saves/
+/gtnh-chronicle/
+*.jsonl

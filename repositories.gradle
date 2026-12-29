@@ -1,0 +1,3 @@
+// No additional repositories required. The GTNH convention configures its own.
+repositories {
+}

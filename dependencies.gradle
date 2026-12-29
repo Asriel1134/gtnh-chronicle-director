@@ -1,0 +1,3 @@
+// No required compile-time mod dependencies; ReplayMod is integrated reflectively.
+dependencies {
+}

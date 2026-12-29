@@ -1,0 +1,40 @@
+{
+  "shots": [
+    {
+      "schema": 1,
+      "label": "工坊开场",
+      "replay": "Example-Workshop.mcpr",
+      "preset": "01-Workshop",
+      "render": {
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+        "mbps": 20
+      }
+    },
+    {
+      "schema": 1,
+      "label": "机器运转",
+      "replay": "Example-Workshop.mcpr",
+      "preset": "02-Process",
+      "render": {
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+        "mbps": 20
+      }
+    },
+    {
+      "schema": 1,
+      "label": "矿脉远景",
+      "replay": "Example-Mine.mcpr",
+      "preset": "01-Mine",
+      "render": {
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+        "mbps": 20
+      }
+    }
+  ]
+}
