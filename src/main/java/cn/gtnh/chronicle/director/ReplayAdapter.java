@@ -29,17 +29,16 @@ final class ReplayAdapter {
     interface Watch {
         boolean cancelled();
         void progress(int frames, int total);
+        default void startup(String phase) {}
+        default void warning(String code) {}
     }
 
-    private static final Watch NOOP = new Watch() {
-        @Override public boolean cancelled() { return false; }
-        @Override public void progress(int frames, int total) { }
-    };
     // An unexpected render failure may leave upstream GL/timer state half-set.
     // Do not start another job after such an error; require a client restart.
     private static volatile boolean healthy = true;
     private static Active active;
     private static final String BASE = "com.replaymod.";
+    private static final String CAMERA_POSITION="camera:position", CAMERA_ROTATION="camera:rotation";
     private static final String OUTPUT_NAME = "[A-Za-z0-9][A-Za-z0-9._-]{0,119}\\.mp4";
 
     private ReplayAdapter() { }
@@ -53,60 +52,89 @@ final class ReplayAdapter {
         }
     }
 
+
     static boolean healthy() { return healthy; }
 
-    static void render(Path copy, String preset, Path output, Path ffmpeg,
-                       int width, int height, int fps, int mbps) throws Exception {
-        render(copy, preset, output, ffmpeg, width, height, fps, mbps, NOOP);
-    }
-
-    static void render(Path copy, String preset, Path output, Path ffmpeg,
-                       int width, int height, int fps, int mbps, Watch watch) throws Exception {
-        if (!healthy) throw new IOException("ReplayMod needs a client restart after an interrupted renderer failure");
-        if (active != null) throw new IOException("A render is already active");
-        if (watch == null) throw new IllegalArgumentException("watch required");
-        copy = copy.toAbsolutePath().normalize();
-        output = output.toAbsolutePath().normalize();
-        ffmpeg = ffmpeg.toAbsolutePath().normalize();
+    /**
+     * Opening returns immediately after establishing ReplayMod's asynchronous connection. Never
+     * drain the packet recording in the opening callback: GuiOpeningReplay must receive normal MC
+     * ticks so its network manager can process FML login and install the world and camera.
+     */
+    static Session open(Path copy, String preset, Path output, Path ffmpeg,
+                        int width, int height, int fps, int mbps, Watch watch) throws Exception {
+        if (!healthy || active != null) throw new IOException("Client not ready for another render");
         checkInputs(copy, preset, output, ffmpeg, width, height, fps, mbps);
         requireClientThread();
         checkCancel(watch);
-
-        final Class<?> replayModClass = cls(BASE + "replay.ReplayModReplay");
-        final Class<?> replayFileClass = cls(BASE + "replaystudio.replay.ReplayFile");
-        final Class<?> handlerClass = cls(BASE + "replay.ReplayHandler");
-        final Class<?> senderClass = cls(BASE + "replay.ReplaySender");
-        final Class<?> rendererClass = cls(BASE + "render.rendering.VideoRenderer");
-        final Class<?> timelineClass = cls(BASE + "replaystudio.pathing.path.Timeline");
-        final Object replayMod = replayModClass.getField("instance").get(null);
-        if (replayMod == null) throw new IOException("ReplayMod is not initialized");
-        final Method getHandler = replayModClass.getMethod("getReplayHandler");
-        if (invoke(getHandler, replayMod) != null) throw new IOException("A replay is already open; close it before rendering jobs");
-        final Object core = invoke(replayModClass.getMethod("getCore"), replayMod);
-        final Object mc = invoke(core.getClass().getMethod("getMinecraft"), core);
-        final Field world = field(mc.getClass(), "theWorld", "field_71441_e");
-        final Method integrated = method(mc.getClass(), new Class<?>[0], "isIntegratedServerRunning", "func_71387_A");
-        if (world.get(mc) != null || Boolean.TRUE.equals(invoke(integrated, mc))) {
-            throw new IOException("Exit the current world/server before rendering");
-        }
-        // A startup/connection/error screen is not the main menu. The outer
-        // gate also checks this, but enforce it here independently before opening.
-        final Object previousScreen = field(mc.getClass(), "currentScreen", "field_71462_r").get(mc);
-        if (!isMainMenu(previousScreen)) throw new IOException("Render jobs start from the main menu only");
-        final Method display = method(mc.getClass(), cls("net.minecraft.client.gui.GuiScreen"),
-                "displayGuiScreen", "func_147108_a");
-        final ClientSnapshot snapshot = new ClientSnapshot(mc);
-
-        final String[] compat = (String[]) invoke(rendererClass.getMethod("checkCompat"), null);
-        if (compat != null) throw new IOException("ReplayMod reports incompatible render settings; inspect the client");
-
-        Object replayFile = null;
-        Object ownedHandler = null;
-        Object renderer = null;
-        Exception pending = null;
-        boolean attemptedStart = false;
-        boolean rendererReturned = false;
+        Session session = new Session(output, ffmpeg, width, height, fps, mbps, watch);
         try {
+            session.open(copy, preset);
+            return session;
+        } catch (Exception e) {
+            throw session.close(e);
+        } catch (LinkageError e) {
+            healthy=false;
+            throw session.close(new IOException("Replay API unavailable; restart the client", e));
+        }
+    }
+
+    static final class Session {
+        final Path output, ffmpeg;
+        final int width, height, fps, mbps;
+        final Watch watch;
+        final Class<?> replayModClass, replayFileClass, handlerClass, senderClass, rendererClass, timelineClass;
+        final Object replayMod, core, mc, previousScreen;
+        final Method getHandler, integrated, display;
+        final Field world, screen;
+        final ClientSnapshot snapshot;
+        Object replayFile, ownedHandler, timeline, renderer, sender, overlayInput;
+        Field positionPacket;
+        Method hasDeferred;
+        String lastStartupState="";
+        int startupLogs;
+        WarmupGate warmup;
+        TerrainProbe terrain;
+        long lastSeekTick;
+        Object posedWorld,posedCamera;
+        boolean warmupFrozen;
+        double warmupSpeed=1.0;
+        int expectedFrames, firstSource;
+        boolean attemptedStart, rendererReturned, closed;
+        final StartupGate gate = new StartupGate();
+
+        Session(Path output, Path ffmpeg, int width, int height, int fps, int mbps, Watch watch) throws Exception {
+            this.output=output; this.ffmpeg=ffmpeg; this.width=width; this.height=height;
+            this.fps=fps; this.mbps=mbps; this.watch=watch;
+            replayModClass = cls(BASE + "replay.ReplayModReplay");
+            replayFileClass = cls(BASE + "replaystudio.replay.ReplayFile");
+            handlerClass = cls(BASE + "replay.ReplayHandler");
+            senderClass = cls(BASE + "replay.ReplaySender");
+            rendererClass = cls(BASE + "render.rendering.VideoRenderer");
+            timelineClass = cls(BASE + "replaystudio.pathing.path.Timeline");
+            replayMod = replayModClass.getField("instance").get(null);
+            if (replayMod == null) throw new IOException("ReplayMod is not initialized");
+            getHandler = replayModClass.getMethod("getReplayHandler");
+            if (invoke(getHandler, replayMod) != null) throw new IOException("A replay is already open; close it before rendering jobs");
+            core = invoke(replayModClass.getMethod("getCore"), replayMod);
+            mc = invoke(core.getClass().getMethod("getMinecraft"), core);
+            world = field(mc.getClass(), "theWorld", "field_71441_e");
+            integrated = method(mc.getClass(), new Class<?>[0], "isIntegratedServerRunning", "func_71387_A");
+            if (world.get(mc) != null || Boolean.TRUE.equals(invoke(integrated, mc))) {
+                throw new IOException("Exit the current world/server before rendering");
+            }
+            // A startup/connection/error screen is not the main menu. The outer
+            // gate also checks this, but enforce it here independently before opening.
+            screen = field(mc.getClass(), "currentScreen", "field_71462_r");
+            previousScreen = screen.get(mc);
+            if (!isMainMenu(previousScreen)) throw new IOException("Render jobs start from the main menu only");
+            display = method(mc.getClass(), cls("net.minecraft.client.gui.GuiScreen"),
+                    "displayGuiScreen", "func_147108_a");
+            snapshot = new ClientSnapshot(mc);
+            final String[] compat = (String[]) invoke(rendererClass.getMethod("checkCompat"), null);
+            if (compat != null) throw new IOException("ReplayMod reports incompatible render settings; inspect the client");
+        }
+
+        void open(Path copy, String preset) throws Exception {
             // Explicit isolated cache, identical to ReplayMod.openReplay's
             // ZipReplayFile constructor, but no writes under replay_recordings.
             final Class<?> studio = cls(BASE + "replaystudio.Studio");
@@ -118,7 +146,7 @@ final class ReplayAdapter {
                     replayStudio, copy.toFile(), copy.toFile(), cache.toFile());
             checkCancel(watch);
             // Preflight the same installed-mod compatibility test as ReplayMod.
-            // The native startReplay(true,false) would otherwise show a prompt
+            // The native startReplay(true,true) would otherwise show a prompt
             // and return null; never auto-approve a missing/different mod.
             Collection<?> modInfo = (Collection<?>) invoke(replayFileClass.getMethod("getModInfo"), replayFile);
             Object difference = newObject(cls(BASE + "core.utils.ModCompat$ModInfoDifference")
@@ -145,11 +173,11 @@ final class ReplayAdapter {
             Map<?, ?> timelines = (Map<?, ?>) invoke(replayFileClass.getMethod("getTimelines",
                     cls(BASE + "replaystudio.pathing.PathingRegistry")), replayFile, registry);
             if (!timelines.containsKey(preset)) throw new IOException("Named timeline preset is missing: " + preset);
-            Object timeline = timelines.get(preset);
-            int expectedFrames = validateTimeline(timelineClass, timeline, duration, fps, watch);
+            timeline = timelines.get(preset);
+            expectedFrames = validateTimeline(timelineClass, timeline, duration, fps, watch);
             checkCancel(watch);
 
-            // Native GUI render queue uses (checkCompatibility=true, async=false).
+            // Use the normal interactive viewer's (checkCompatibility=true, async=true).
             // Check again immediately before calling; the API would close an
             // already-open replay itself if called indiscriminately.
             if (invoke(getHandler, replayMod) != null || world.get(mc) != null || Boolean.TRUE.equals(invoke(integrated, mc))
@@ -157,9 +185,10 @@ final class ReplayAdapter {
                 throw new IOException("Client left the idle main menu");
             }
             attemptedStart = true;
+            snapshot.focus.acquire(); // only in the owned job, before the first replay frame
             try {
                 ownedHandler = invoke(replayModClass.getMethod("startReplay", replayFileClass, boolean.class, boolean.class),
-                        replayMod, replayFile, true, false);
+                        replayMod, replayFile, true, true);
             } catch (Exception e) {
                 // The upstream constructor opens its embedded network channel
                 // before assigning getReplayHandler(); a partial start is not
@@ -169,25 +198,147 @@ final class ReplayAdapter {
             }
             if (ownedHandler == null) throw new IOException("ReplayMod declined opening the staged replay");
             if (invoke(getHandler, replayMod) != ownedHandler) throw new IOException("Replay ownership was lost");
-            Object sender = invoke(handlerClass.getMethod("getReplaySender"), ownedHandler);
-            Method send = senderClass.getMethod("sendPacketsTill", int.class);
-            // Same synchronous world initialization as native GuiRenderQueue.
-            // Bound the scan to the archive duration and a reasonable startup
-            // budget. Most usable recordings load the world in under a second.
-            final int primeLimit = Math.min(duration, 120_000);
-            final long startNanos = System.nanoTime();
-            int replayMs = Math.min(1000, primeLimit);
-            Method camera = handlerClass.getMethod("getCameraEntity");
-            while (world.get(mc) == null || invoke(camera, ownedHandler) == null) {
-                checkCancel(watch);
-                invoke(send, sender, replayMs);
-                if (world.get(mc) != null && invoke(camera, ownedHandler) != null) break;
-                if (replayMs >= primeLimit || System.nanoTime() - startNanos > 120_000_000_000L) {
-                    throw new IOException("Replay did not load a world/player in the startup window");
-                }
-                replayMs = Math.min(replayMs + 1000, primeLimit);
-            }
+            Class<?> property = cls(BASE + "replaystudio.pathing.property.Property");
+            Object time = invoke(timelineClass.getMethod("getProperty", String.class), timeline, "timestamp");
+            firstSource = ((Number)value(timelineClass.getMethod("getValue", property, long.class), timeline, time, 0L)).intValue();
+            sender=invoke(handlerClass.getMethod("getReplaySender"),ownedHandler);
+            // The V2.0 overlay automatically mounts its own screen when its cursor becomes
+            // visible (AbstractGuiOverlay.updateUserInputGui). It is not an unrelated GUI.
+            Object overlay=invoke(handlerClass.getMethod("getOverlay"),ownedHandler);
+            Field input=cls(BASE+"lib.de.johni0702.minecraft.gui.container.AbstractGuiOverlay").getDeclaredField("userInputGuiScreen");
+            input.setAccessible(true);
+            overlayInput=input.get(overlay);
+            positionPacket=cls(BASE+"replay.FullReplaySender").getDeclaredField("hasWorldLoaded");
+            positionPacket.setAccessible(true);
+            hasDeferred=cls("com.gtnh.replaycompat.util.NullWorldGuard").getMethod("hasDeferred");
+            gate.opened(System.nanoTime());
+            watch.startup("world");
+        }
+
+        // Called once per genuine END render frame (also runs while replay time is paused).
+        // It returns to Minecraft immediately if the native loader still needs more ticks.
+        boolean ready(long clientTick) throws Exception {
+            requireClientThread();
             checkCancel(watch);
+            Object current=invoke(getHandler,replayMod);
+            if(current!=ownedHandler)throw new StartupGate.Failure("startup_ownership_lost",
+                    "本任务的回放已关闭或被替换，未开始渲染。",current==null?"handler=closed":"handler=replaced");
+            if(Boolean.TRUE.equals(invoke(integrated,mc)))throw new StartupGate.Failure("startup_other_world",
+                    "游戏已切换至真实世界，未开始渲染。","integratedServer=true");
+            Object gui=screen.get(mc),w=world.get(mc),camera=invoke(handlerClass.getMethod("getCameraEntity"),ownedHandler);
+            String name=gui==null?"none":gui.getClass().getName();
+            if(!name.matches("[A-Za-z0-9_.$]{1,240}"))name="unknown";
+            boolean loading=name.equals(BASE+"replay.gui.screen.GuiOpeningReplay")
+                    || name.equals("net.minecraft.client.gui.GuiDownloadTerrain");
+            StartupGate.ScreenKind kind=StartupGate.screen(gui,overlayInput,loading);
+            boolean position=positionPacket.getBoolean(sender);
+            boolean deferred=Boolean.TRUE.equals(invoke(hasDeferred,null));
+            String state="screen="+kind+"("+name+") world="+(w!=null)+" camera="+(camera!=null)
+                    +" position="+position+" deferred="+deferred;
+            // Redacted transition-only logging: no job paths, server/player identifiers or packet data.
+            if(!state.equals(lastStartupState)&&startupLogs++<24)
+                startupLog(state);
+            lastStartupState=state;
+            String diagnostic=state+" clockMs="+invoke(senderClass.getMethod("currentTimeStamp"),sender);
+            // Do not override settings while an unrelated UI is on screen; never dismiss
+            // an intentional pause or options menu. Re-acquire only when our replay resumes.
+            if(kind==StartupGate.ScreenKind.OTHER)snapshot.focus.release();
+            else snapshot.focus.acquire();
+            String uiPhase=kind==StartupGate.ScreenKind.OTHER?
+                    (!snapshot.foreground()?"foreground":name.equals("net.minecraft.client.gui.GuiIngameMenu")?"manual_pause":"screen"):null;
+            long now=System.nanoTime();
+            if(!gate.started()){
+                boolean ready=gate.ready(now,clientTick,w,camera,position,deferred,kind,diagnostic);
+                watch.startup(uiPhase==null?gate.phase:uiPhase);
+                if(!ready)return false;
+                // The native timeline player will also call setSyncModeAndWait. Doing so
+                // once here lets us feed bounded monotonic batches before encoder setup.
+                invoke(senderClass.getMethod("setSyncModeAndWait"),sender);
+                int primed=((Number)invoke(senderClass.getMethod("currentTimeStamp"),sender)).intValue();
+                warmup=new WarmupGate(primed,firstSource,now);
+                terrain=TerrainProbe.create();
+                lastSeekTick=clientTick;
+                startupLog("phase=preseek primedMs="+primed+" targetMs="+warmup.target+" firstSourceMs="+firstSource);
+                watch.startup("seek");
+                return false;
+            }
+            warmup.checkDeadline(now);
+            boolean sceneReady=(kind==StartupGate.ScreenKind.CLEAR||kind==StartupGate.ScreenKind.OWNED_INPUT)
+                    && w!=null&&camera!=null&&position&&!deferred;
+            if(!sceneReady){
+                if(warmup.hasPose()){
+                    if(w==null||camera==null||deferred)resumeWarmupClock();
+                    warmup.resetPose();
+                }
+                watch.startup(uiPhase!=null?uiPhase:deferred?"packets":"seek");
+                return false;
+            }
+            if(!warmup.reached()){
+                // A real normal tick between requests lets dimension/world transitions and
+                // deferred network packets settle; we never pump the whole recording at once.
+                if(clientTick==lastSeekTick)return false;
+                int next=warmup.next();
+                invoke(senderClass.getMethod("sendPacketsTill",int.class),sender,next);
+                warmup.advanced(((Number)invoke(senderClass.getMethod("currentTimeStamp"),sender)).intValue());
+                lastSeekTick=clientTick;
+                watch.startup("seek");
+                return false;
+            }
+            if(!warmup.hasPose()||w!=posedWorld||camera!=posedCamera){
+                // At least one normal tick after the final preseek packet. If a UI interrupted
+                // warmup while the native timer was frozen, briefly restore that timer first.
+                if(warmupFrozen){resumeWarmupClock();lastSeekTick=clientTick;warmup.resetPose();return false;}
+                if(clientTick==lastSeekTick)return false;
+                applyInitialPose();
+                warmupSpeed=((Number)invoke(senderClass.getMethod("getReplaySpeed"),sender)).doubleValue();
+                if(warmupSpeed<=0.0)warmupSpeed=1.0;
+                invoke(senderClass.getMethod("setReplaySpeed",double.class),sender,0.0);
+                warmupFrozen=true;
+                posedWorld=w;posedCamera=camera;
+                warmup.posed(now);
+                startupLog("phase=mesh_warmup replayMs="+warmup.target+" probe="+(terrain!=null));
+                watch.startup("warmup");
+                return false;
+            }
+            TerrainProbe.Sample sample=terrain==null?new TerrainProbe.Sample(false,-1,false,-1):terrain.sample(w);
+            watch.startup("warmup");
+            if(!warmup.meshReady(now,sample.known,sample.visible,sample.idle))return false;
+            startupLog("phase=mesh_ready visible="+sample.visible+" busy="+sample.busy+" idle="+sample.idle
+                    +" warning="+(warmup.warning().isEmpty()?"none":warmup.warning()));
+            if(!warmup.warning().isEmpty())watch.warning(warmup.warning());
+            resumeWarmupClock();
+            return true;
+        }
+
+        private void applyInitialPose()throws Exception{
+            // Apply only the two camera properties, not Timeline.applyToGame() (which
+            // also advances its timestamp). The real first source/output frame is unchanged.
+            InitialPose pose=resolveInitialPose(timelineClass,timeline);
+            pose.position.apply(ownedHandler);
+            pose.rotation.apply(ownedHandler);
+        }
+        private void resumeWarmupClock()throws Exception{
+            if(warmupFrozen){
+                invoke(senderClass.getMethod("setReplaySpeed",double.class),sender,warmupSpeed);
+                warmupFrozen=false;
+            }
+        }
+
+        void renderReady() throws Exception {
+            requireClientThread();
+            checkCancel(watch);
+            Object gui=screen.get(mc);
+            if (!gate.started() || invoke(getHandler,replayMod)!=ownedHandler || world.get(mc)==null
+                    || invoke(handlerClass.getMethod("getCameraEntity"),ownedHandler)==null
+                    || Boolean.TRUE.equals(invoke(integrated,mc)) || (gui!=null&&gui!=overlayInput))
+                throw new StartupGate.Failure("startup_handoff_changed",
+                        "开始渲染前回放的世界、界面或控制权发生变化。","handoff=changed");
+            // Native renderer will re-enter the unchanged timeline and preroll at its original timestamp.
+            // Sync handoff is idempotent here; currentTimeStamp remains the actual packet clock.
+            invoke(senderClass.getMethod("setSyncModeAndWait"),sender);
+            int primed=((Number)invoke(senderClass.getMethod("currentTimeStamp"),sender)).intValue();
+            startupLog("handoff=sync packetMs="+primed+" firstSourceMs="+firstSource);
+            StartupGate.checkPreroll(primed,firstSource);
             final Class<?> settingsClass = cls(BASE + "render.RenderSettings");
             final Object settings = createSettings(settingsClass, output, ffmpeg, width, height, fps, mbps);
             try {
@@ -239,9 +390,12 @@ final class ReplayAdapter {
                 throw new IOException("No usable MP4 was written");
             }
             watch.progress(done, total);
-        } catch (Exception e) {
-            pending = e;
-        } finally {
+        }
+
+        /** Close at most once. Never end a replacement replay or return a player to the menu. */
+        Exception close(Exception pending) {
+            if (closed) return pending;
+            closed=true;
             active = null;
             // Best-effort cancellation/encoder cleanup of our own renderer on
             // unexpected failure. If the process remains alive, no next job.
@@ -253,39 +407,37 @@ final class ReplayAdapter {
                     if (encoder != null && encoder.isAlive()) encoder.destroy();
                 } catch (Exception e) { pending = append(pending, e); }
             }
+            boolean restore = false;
             try {
                 Object current = invoke(getHandler, replayMod);
-                if (ownedHandler != null && current == ownedHandler) {
+                if (ownedHandler != null && current == ownedHandler && Boolean.TRUE.equals(invoke(integrated,mc))) {
+                    // Do not let native endReplay unload an unrelated integrated server.
+                    healthy=false;
+                } else if (ownedHandler != null && current == ownedHandler) {
+                    restore = true;
                     invoke(handlerClass.getMethod("endReplay"), ownedHandler);
+                    if (invoke(getHandler,replayMod)!=null || world.get(mc)!=null || Boolean.TRUE.equals(invoke(integrated,mc))) {
+                        healthy=false;
+                        pending=append(pending,new IOException("Replay cleanup incomplete; restart the client"));
+                    } else {
+                        invoke(display,mc,previousScreen);
+                    }
                 } else if (ownedHandler == null && replayFile != null && current == null) {
-                    // Start may have thrown during constructor side effects.
-                    // The archive is still ours; close it, never stop an
-                    // unrelated handler discovered in the client.
                     invoke(replayFileClass.getMethod("close"), replayFile);
+                    if (attemptedStart) healthy=false;
                 }
-                if (attemptedStart && invoke(getHandler, replayMod) != null) {
-                    healthy = false;
-                    pending = append(pending, new IOException("Replay cleanup incomplete; restart the client"));
-                }
-                if (world.get(mc) != null || Boolean.TRUE.equals(invoke(integrated, mc))) {
-                    healthy = false;
-                    pending = append(pending, new IOException("A replay world remains loaded; restart the client"));
-                }
-                if (attemptedStart && world.get(mc) == null && !Boolean.TRUE.equals(invoke(integrated, mc))
-                        && invoke(getHandler, replayMod) == null) {
-                    // endReplay normally displays null -> native main menu. A
-                    // custom menu was present before the replay; restore it.
-                    invoke(display, mc, previousScreen);
-                }
-            } catch (Exception e) {
-                healthy = false;
-                pending = append(pending, e);
+            } catch (Exception | LinkageError e) {
+                healthy=false; pending=append(pending,new IOException("Replay cleanup incomplete; restart the client",e));
             }
-            try { snapshot.restore(); }
-            catch (Exception e) { healthy = false; pending = append(pending, e); }
+            if (restore) try { snapshot.restore(); }
+            catch (Exception e) { healthy=false;pending=append(pending,e); }
+            try { snapshot.focus.release(); }
+            catch (Exception e) { healthy=false;pending=append(pending,e); }
+            return pending;
         }
-        if (pending != null) throw pending;
     }
+
+    static void startupLog(String note){System.out.println("[Chronicle Director] Startup "+note);}
 
     /** Called from the busy branch of FML ClientTickEvent, never a worker. */
     static void poll() {
@@ -376,8 +528,8 @@ final class ReplayAdapter {
         Method getValue = timelineType.getMethod("getValue", propertyType, long.class);
         Method getProperty = timelineType.getMethod("getProperty", String.class);
         Object timestamp = invoke(getProperty, timeline, "timestamp");
-        Object position = invoke(getProperty, timeline, "camera:position");
-        Object rotation = invoke(getProperty, timeline, "camera:rotation");
+        Object position = invoke(getProperty, timeline, CAMERA_POSITION);
+        Object rotation = invoke(getProperty, timeline, CAMERA_ROTATION);
         Object interpolationFixed = invoke(getProperty, timeline, "interpolationFixed");
         if (timestamp == null || position == null || rotation == null) throw new IOException("Required camera/time properties missing");
         List<?> paths = (List<?>) invoke(timelineType.getMethod("getPaths"), timeline);
@@ -420,6 +572,47 @@ final class ReplayAdapter {
             checkTriple(value(getValue, timeline, rotation, at), true);
         }
         return frameCount;
+    }
+
+    // The external property IDs include their group ("camera:"); validation and the
+    // actual initial-pose handoff use the exact same identifiers.
+    static final class PosePart {
+        final String key;
+        final Object property,value;
+        final Method method;
+        PosePart(String key,Object property,Object value,Method method){
+            this.key=key;this.property=property;this.value=value;this.method=method;
+        }
+        void apply(Object handler)throws StartupGate.Failure{
+            try{invoke(method,property,value,handler);}
+            catch(Exception|LinkageError e){throw poseFailure("apply",key,e);}
+        }
+    }
+    static final class InitialPose {
+        final PosePart position,rotation;
+        InitialPose(PosePart p,PosePart r){position=p;rotation=r;}
+    }
+    static InitialPose resolveInitialPose(Class<?> timelineClass,Object timeline)throws StartupGate.Failure{
+        return new InitialPose(resolvePosePart(timelineClass,timeline,CAMERA_POSITION),resolvePosePart(timelineClass,timeline,CAMERA_ROTATION));
+    }
+    private static PosePart resolvePosePart(Class<?> timelineClass,Object timeline,String key)throws StartupGate.Failure{
+        try{
+            Class<?> property=cls(BASE+"replaystudio.pathing.property.Property");
+            Method getter=timelineClass.getMethod("getValue",property,long.class);
+            Method apply=property.getMethod("applyToGame",Object.class,Object.class);
+            Object p=invoke(timelineClass.getMethod("getProperty",String.class),timeline,key);
+            if(p==null)throw new IOException("Missing registered camera property");
+            Object initial=value(getter,timeline,p,0L);
+            return new PosePart(key,p,initial,apply);
+        }catch(Exception|LinkageError e){throw poseFailure("read",key,e);}
+    }
+    private static StartupGate.Failure poseFailure(String operation,String key,Throwable e){
+        boolean reading="read".equals(operation);
+        StartupGate.Failure failure=new StartupGate.Failure(reading?"warmup_pose_read":"warmup_pose_apply",
+                reading?"首帧预热：读取已注册的相机属性失败，未开始编码。":"首帧预热：将首帧机位应用到回放摄像机失败，未开始编码。",
+                "phase=initial_pose_"+operation+" key="+key+" errorType="+e.getClass().getSimpleName());
+        failure.initCause(e);
+        return failure;
     }
 
     private static Object value(Method getValue, Object timeline, Object property, long at) throws Exception {
@@ -481,6 +674,7 @@ final class ReplayAdapter {
         final Object settings;
         final Field debug;
         final boolean debugValue;
+        final SessionFlag focus;
         final Object[] categories;
         final float[] levels;
         final Method getLevel, setLevel;
@@ -488,12 +682,18 @@ final class ReplayAdapter {
             settings = field(mc.getClass(), "gameSettings", "field_71474_y").get(mc);
             debug = field(settings.getClass(), "showDebugInfo", "field_74330_P");
             debugValue = debug.getBoolean(settings);
+            // MCP 1.7.10/SRG field confirmed in Angelica 2.2.53 FlybyRunner.
+            focus = new SessionFlag(settings,field(settings.getClass(),"pauseOnLostFocus","field_82881_y"));
             Class<?> category = cls("net.minecraft.client.audio.SoundCategory");
             categories = category.getEnumConstants();
             levels = new float[categories.length];
             getLevel = method(settings.getClass(), category, "getSoundLevel", "func_151438_a");
             setLevel = method(settings.getClass(), new Class<?>[] {category, float.class}, "setSoundLevel", "func_151439_a");
             for (int i = 0; i < levels.length; i++) levels[i] = ((Number) invoke(getLevel, settings, categories[i])).floatValue();
+        }
+        boolean foreground(){
+            try{return Boolean.TRUE.equals(invoke(cls("org.lwjgl.opengl.Display").getMethod("isActive"),null));}
+            catch(Exception|LinkageError ignored){return true;}
         }
         void restore() throws Exception {
             debug.setBoolean(settings, debugValue);

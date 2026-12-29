@@ -221,7 +221,7 @@ class Console(ttk.Frame):
             self.armed_text.set("队列已启用" if active else "队列已暂停")
             client=self.queue.heartbeat()
             state=client["state"]
-            descriptions={"not_seen":"未收到游戏心跳","unreadable":"心跳无效","unavailable":"游戏/ReplayMod 不兼容","paused":"游戏等待启用","waiting_menu":"等待游戏返回主菜单","idle":"游戏就绪","ready":"游戏就绪","rendering":"游戏正在处理任务"}
+            descriptions={"not_seen":"未收到游戏心跳","unreadable":"心跳无效","unavailable":"游戏/ReplayMod 不兼容","paused":"游戏等待启用","waiting_menu":"等待游戏返回主菜单","idle":"游戏就绪","ready":"游戏就绪","opening":"正在载入回放世界","rendering":"游戏正在处理任务"}
             client_desc=descriptions.get(state,state)
             if client["stale"] and state not in ("not_seen","unreadable"):
                 client_desc+="（心跳过期，不代表停止）"

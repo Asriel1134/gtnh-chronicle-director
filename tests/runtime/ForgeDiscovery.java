@@ -41,7 +41,7 @@ public final class ForgeDiscovery {
         Class<?> modType = Class.forName(entry);
         Mod metadata = modType.getAnnotation(Mod.class);
         if (metadata == null || !"chronicle_director".equals(metadata.modid())
-            || !"1.0.0".equals(metadata.version()) || !"*".equals(metadata.acceptableRemoteVersions())
+            || !"1.0.4".equals(metadata.version()) || !"*".equals(metadata.acceptableRemoteVersions())
             || !"[1.7.10]".equals(metadata.acceptedMinecraftVersions())) {
             throw new AssertionError("Bad remote or version metadata");
         }
@@ -54,6 +54,10 @@ public final class ForgeDiscovery {
         ASMEventHandler wrapper = new ASMEventHandler(mod, tick, null);
         wrapper.invoke(new TickEvent.ClientTickEvent(TickEvent.Phase.START));
         wrapper.invoke(new TickEvent.ClientTickEvent(TickEvent.Phase.END));
+        Method frame=modType.getMethod("frame",TickEvent.RenderTickEvent.class);
+        if(!frame.isAnnotationPresent(SubscribeEvent.class))throw new AssertionError("Missing frame subscription");
+        ASMEventHandler renderEnd=new ASMEventHandler(mod,frame,null);
+        renderEnd.invoke(new TickEvent.RenderTickEvent(TickEvent.Phase.END,0f));
         System.out.println("REAL_FORGE_1614_DISCOVERY_AND_DISABLED_DISPATCH_PASS classes=" + n);
     }
 }

@@ -15,7 +15,7 @@ final class DirectorQueue implements Closeable {
     final FileChannel lockFile;final FileLock lock;
     static final class MissingMediaTools extends IOException {private static final long serialVersionUID=1L;MissingMediaTools(IOException e){super(e.getMessage(),e);}}
     static final class Ticket {
-        final JobSpec spec;final Path copy,film,media,folder;final String preset;final int duration;
+        final JobSpec spec;final Path copy,film,media,folder;final String preset;final int duration;volatile String stage="打开回放";volatile String warning="";
         Ticket(JobSpec s,Path folder,Path media,String preset,int duration){spec=s;this.folder=folder;this.media=media;this.preset=preset;this.duration=duration;copy=folder.resolve("scene.mcpr");film=folder.resolve("clip.mp4");}
     }
     DirectorQueue(Path instance)throws IOException{
@@ -32,10 +32,28 @@ final class DirectorQueue implements Closeable {
         }return cur;
     }
     static String read(Path p,int max)throws IOException{if(!Files.isRegularFile(p,NOFOLLOW_LINKS)||Files.size(p)>max)throw new IOException("不是普通文件，或内容超限");try(InputStream in=Files.newInputStream(p,NOFOLLOW_LINKS)){return Archive.utf(in,max);}}
+    interface IoAction {void run() throws IOException;}
+    static boolean sharing(IOException err) {
+        if(err instanceof AccessDeniedException)return true;
+        if(!(err instanceof FileSystemException))return false;
+        String reason=((FileSystemException)err).getReason();
+        if(reason==null)return false;
+        String r=reason.toLowerCase(Locale.ROOT);
+        return r.contains("used by another process") || r.contains("sharing violation") ||
+               r.contains("另一个程序正在使用") || r.contains("另一进程正在使用");
+    }
+    // Retry only repeatable single operations, never a render or a whole publication.
+    static void onSharing(IoAction fn) throws IOException {
+        for(int n=0;;n++)try{fn.run();return;}catch(IOException e){
+            if(n>=5 || !sharing(e))throw e;
+            try{Thread.sleep(10L<<n);}catch(InterruptedException interrupted){
+                Thread.currentThread().interrupt();throw new InterruptedIOException("本地文件操作已中断");}
+        }
+    }
     static void write(Path to,Object data)throws IOException{
         Path tmp=Files.createTempFile(to.getParent(),".director-",".tmp");
         try{byte[] bytes=Json.write(data).getBytes(StandardCharsets.UTF_8);try(FileChannel ch=FileChannel.open(tmp,StandardOpenOption.WRITE)){ByteBuffer b=ByteBuffer.wrap(bytes);while(b.hasRemaining())ch.write(b);ch.force(true);}
-            try{Files.move(tmp,to,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}catch(AtomicMoveNotSupportedException e){Files.move(tmp,to,StandardCopyOption.REPLACE_EXISTING);}
+            onSharing(()->{try{Files.move(tmp,to,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}catch(AtomicMoveNotSupportedException e){Files.move(tmp,to,StandardCopyOption.REPLACE_EXISTING);}});
         }finally{Files.deleteIfExists(tmp);}
     }
     void info(String id,String state,String msg,Map<String,Object> extras)throws IOException{
@@ -72,13 +90,16 @@ final class DirectorQueue implements Closeable {
             if(!armed())continue;
             Path ff;try{ff=Media.ffmpeg(instance);}catch(IOException missing){throw new MissingMediaTools(missing);}
             Path claimed=running.resolve(id+".json");
-            try{Files.move(p,claimed);}catch(NoSuchFileException race){continue;}
+            try{onSharing(()->Files.move(p,claimed));}catch(NoSuchFileException race){continue;}
+            String stage="读取任务";
             try{
                 JobSpec j=JobSpec.parse(read(claimed,2*1024*1024),id);
                 info(id,"preparing","正在核验回放并制作独立副本。",null);
                 Path replayRoot=instance.resolve("replay_recordings");if(!Files.isDirectory(replayRoot,NOFOLLOW_LINKS)||!replayRoot.equals(replayRoot.toRealPath()))throw new IOException("找不到安全的 replay_recordings 目录");
+                stage="校验原录像";
                 Path input=replayRoot.resolve(j.replay);if(!input.normalize().getParent().equals(replayRoot)||!input.equals(input.toRealPath()))throw new IOException("回放不存在或不是直接的普通文件");
                 Path film=out.resolve(id+".mp4");if(Files.exists(film,NOFOLLOW_LINKS))throw new IOException("该任务的成片已存在，不覆盖原文件");
+                stage="准备回放工作副本";
                 Path folder=work.resolve(id);Files.createDirectory(folder);Files.write(folder.resolve(".director-owner"),id.getBytes(StandardCharsets.US_ASCII),StandardOpenOption.CREATE_NEW);
                 Path copy=folder.resolve("scene.mcpr");String name=Archive.prepare(input,copy,j,new Archive.Stop(){
                     long lastMs;public boolean now(){return cancelled(id);}
@@ -91,31 +112,60 @@ final class DirectorQueue implements Closeable {
                 if(cancelled(id))throw new InterruptedIOException("准备期间已取消");
                 info(id,"preparing","镜头已就绪，等待已启用的游戏主菜单。",Json.obj("durationMs",duration));
                 return new Ticket(j,folder,ff,name,duration);
-            }catch(Exception e){terminal(id,e);}
+            }catch(Exception e){terminal(id,e,stage);}
         }
         return null;
     }
     boolean start(Ticket t)throws IOException{
         String id=t.spec.id;if(cancelled(id)){terminal(id,new InterruptedIOException("已取消"));return false;}
-        if(!armed())return false;info(id,"rendering","正在游戏内渲染；不要启动其他回放或进入服务器。",Json.obj("durationMs",t.duration));return true;
+        if(!armed())return false;info(id,"preparing","正在打开回放，等待游戏正常载入世界与摄像机。",Json.obj("durationMs",t.duration));return true;
     }
     void success(Ticket t)throws Exception{
         String id=t.spec.id;if(cancelled(id)){terminal(id,new InterruptedIOException("已取消，未发布该镜头"));return;}
-        Map<String,Object> proof=Media.verify(t.media,t.film,t.spec,t.duration);
+        t.stage="校验成片";Map<String,Object> proof=Media.verify(t.media,t.film,t.spec,t.duration);
         if(cancelled(id)){terminal(id,new InterruptedIOException("验收期间已取消，未发布"));return;}
         Path target=out.resolve(id+".mp4");if(Files.exists(target,NOFOLLOW_LINKS))throw new IOException("输出已存在，拒绝覆盖");
-        Files.move(t.film,target);info(id,"succeeded","已核对 MP4 的 H.264 视频轨、尺寸、时长和帧数。",Json.obj("output","replay_videos/chronicle/"+id+".mp4","video",proof));
+        t.stage="发布成片";onSharing(()->Files.move(t.film,target));t.stage="写入任务状态";
+        Map<String,Object> details=Json.obj("output","replay_videos/chronicle/"+id+".mp4","video",proof);
+        String msg="已核对 MP4 的 H.264 视频轨、尺寸、时长和帧数。";
+        if(!t.warning.isEmpty()){
+            details.put("visualWarning",t.warning);
+            msg+="terrain_probe_unavailable".equals(t.warning)?" 未能检测区块网格队列；请查看首、中、末帧。":
+                 "terrain_no_visible_geometry".equals(t.warning)?" 预热时无可见区块几何；请先查看首帧是否为空画面。":
+                 " 区块网格预热未完全稳定；请先查看首、中、末帧。";
+        }
+        info(id,"succeeded",msg,details);
         // Proof and terminal status have committed. A cleanup error must never turn a verified success into failure.
         try{retire(id);}catch(IOException cleanup){System.err.println("[Chronicle Director] Completed export; cleanup will be retried on restart.");}
     }
-    void abandon(Ticket t,Exception e)throws IOException{terminal(t.spec.id,e);}
-    private void terminal(String id,Exception e)throws IOException{
+    void abandon(Ticket t,Exception e)throws IOException{terminal(t.spec.id,e,t.stage);}
+    private void terminal(String id,Exception e)throws IOException{terminal(id,e,"处理任务");}
+    private String location(IOException err){
+        if(!(err instanceof FileSystemException))return "文件";
+        String file=((FileSystemException)err).getFile();
+        if(file==null)return "文件";
+        try{Path p=Paths.get(file).toAbsolutePath().normalize();
+            if(p.startsWith(status)||p.equals(root.resolve("client.json")))return "状态文件";
+            if(p.startsWith(work))return "作业工作副本";
+            if(p.startsWith(out))return "成片输出目录";
+            if(p.startsWith(instance.resolve("replay_recordings")))return "原录像";
+            if(p.startsWith(root))return "队列目录";
+        }catch(InvalidPathException ignored){}
+        return "本地文件";
+    }
+    private void terminal(String id,Exception e,String stage)throws IOException{
         boolean c=e instanceof InterruptedIOException||cancelled(id);String m=e.getMessage();
         String code="job_failed";
-        if(e instanceof NoSuchFileException){code="missing_local_file";m="指定回放或其本地工作文件不存在。请刷新录像列表后重新提交。";}
+        IOException denied=null;
+        for(Throwable cause=e;cause!=null;cause=cause.getCause())if(cause instanceof IOException && sharing((IOException)cause)){denied=(IOException)cause;break;}
+        if(denied!=null){code="file_access_denied";m=stage+"："+location(denied)+"被拒绝访问。请关闭占用该文件的程序，确认实例目录可读写后再试。";}
+        else if(e instanceof StartupGate.Failure){code=((StartupGate.Failure)e).code;}
+        else if(e instanceof NoSuchFileException){code="missing_local_file";m="指定回放或其本地工作文件不存在。请刷新录像列表后重新提交。";}
         else if(m!=null){
             if(m.startsWith("Recording/client mod mismatch")){code="mod_mismatch";m="回放录制时的模组缺失或版本不同。请使用录制时的 GTNH 实例与模组组合。";}
             else if(m.contains("restart the client")||m.contains("client restart")){code="restart_required";m="ReplayMod 原生渲染器未能完整恢复。请先重启游戏，再重试此镜头。";}
+            else if(m.contains("interrupted by another screen")||m.contains("closed or changed during startup")){code="startup_interrupted";m="回放启动期间已关闭或切换界面，未开始渲染。请返回主菜单后重新提交。";}
+            else if(m.startsWith("早于回放世界就绪时间")){code="shot_before_world_ready";}
             else if(m.contains("startup window")){code="world_not_loaded";m="回放在可用启动时间内没有载入世界和玩家。请先手动确认该回放能在本实例打开。";}
             else if(m.contains("incompatible render settings")){code="render_incompatible";m="ReplayMod 报告当前渲染设置不兼容。请在游戏中验证同一光影与最低画质预设能否导出。";}
             else if(m.contains("FFmpeg did not finish")||m.contains("usable MP4")){code="encoder_failed";m="FFmpeg 未正常完成编码。请检查可用空间与配套本地编码器。";}
@@ -126,19 +176,24 @@ final class DirectorQueue implements Closeable {
         // Never echo arbitrary game/replay packet data, FFmpeg command lines or connection details.
         boolean own=!"job_failed".equals(code)||e.getClass()==IOException.class||e instanceof IllegalArgumentException||e instanceof InterruptedIOException;
         if(!own||m==null||m.isEmpty()||m.length()>180||m.contains("://")||m.indexOf('\\')>=0||m.indexOf('/')>=0||m.contains("\n"))m="请检查回放、镜头预设、FFmpeg 和可用空间（"+e.getClass().getSimpleName()+"）";
-        info(id,c?"cancelled":"failed",c?"任务已取消；未发布不完整的视频。":m,Json.obj("code",c?"cancelled":code));retire(id);
+        Map<String,Object> details=Json.obj("code",c?"cancelled":code);
+        if(!c&&e instanceof StartupGate.Failure)details.put("startup",((StartupGate.Failure)e).diagnostic);
+        info(id,c?"cancelled":"failed",c?"任务已取消；未发布不完整的视频。":m,details);retire(id);
     }
     void retire(String id)throws IOException{
         Path req=running.resolve(id+".json"),past=history.resolve(id+".json");
-        if(Files.exists(req,NOFOLLOW_LINKS)&&!Files.exists(past,NOFOLLOW_LINKS))Files.move(req,past);
+        // Keep the running receipt until private cleanup is complete, so recovery can try again.
         Files.deleteIfExists(cancel.resolve(id+".cancel"));
-        Path f=work.resolve(id);if(!Files.isDirectory(f,NOFOLLOW_LINKS)||!f.equals(f.toRealPath()))return;
-        Path mark=f.resolve(".director-owner");try{if(!read(mark,64).equals(id))return;}catch(IOException e){return;}
+        Path f=work.resolve(id);
+        if(Files.isDirectory(f,NOFOLLOW_LINKS)&&f.equals(f.toRealPath())){
+        Path mark=f.resolve(".director-owner");if(Files.isRegularFile(mark,NOFOLLOW_LINKS)&&read(mark,64).equals(id)){
         Files.walkFileTree(f,new SimpleFileVisitor<Path>(){
-            @Override public FileVisitResult visitFile(Path p,BasicFileAttributes a)throws IOException{Files.delete(p);return FileVisitResult.CONTINUE;}
+            @Override public FileVisitResult visitFile(Path p,BasicFileAttributes a)throws IOException{if(!p.equals(mark))onSharing(()->Files.deleteIfExists(p));return FileVisitResult.CONTINUE;}
             @Override public FileVisitResult preVisitDirectory(Path p,BasicFileAttributes a)throws IOException{if(!p.toRealPath().startsWith(f))throw new IOException("拒绝跨越工作的副本目录");return FileVisitResult.CONTINUE;}
-            @Override public FileVisitResult postVisitDirectory(Path p,IOException e)throws IOException{if(e!=null)throw e;Files.delete(p);return FileVisitResult.CONTINUE;}
+            @Override public FileVisitResult postVisitDirectory(Path p,IOException e)throws IOException{if(e!=null)throw e;if(!p.equals(f))onSharing(()->Files.deleteIfExists(p));return FileVisitResult.CONTINUE;}
         });
+        onSharing(()->Files.deleteIfExists(mark));onSharing(()->Files.deleteIfExists(f));}}
+        if(Files.exists(req,NOFOLLOW_LINKS)&&!Files.exists(past,NOFOLLOW_LINKS))onSharing(()->Files.move(req,past));
     }
     @Override public void close()throws IOException{try{if(lock.isValid())lock.release();}finally{lockFile.close();}}
 }

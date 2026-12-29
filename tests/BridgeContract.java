@@ -217,6 +217,99 @@ public final class BridgeContract {
         return String.valueOf(Json.map(Json.parse(DirectorQueue.read(q.status.resolve(id+".json"),65536))).get("state"));
     }
     static String uuid(int n){return String.format(Locale.ROOT,"00000000-0000-4000-8000-%012d",n);}
+    static void startupTests() throws Exception {
+        StartupGate gate=new StartupGate();FrameDriver driver=new FrameDriver();
+        Object[] world={null},camera={null},screen={new Object()};
+        Object input=new Object(),unrelated=new Object();
+        boolean[] position={false},deferred={true},loading={true};
+        long[] now={0},tick={0};int[] rendered={0},finished={0};
+        gate.opened(now[0]);
+        driver.open(new FrameDriver.Job(){
+            public boolean ready()throws Exception{return gate.ready(now[0],tick[0],world[0],camera[0],position[0],
+                    deferred[0],StartupGate.screen(screen[0],input,loading[0]),"fixture");}
+            public void render(){driver.step();rendered[0]++;}
+            public void finish(Exception failure){if(failure!=null)throw new AssertionError(failure);finished[0]++;}
+        });
+        for(int i=0;i<200;i++){now[0]+=50_000_000;tick[0]++;driver.step();}
+        check(rendered[0]==0&&finished[0]==0,"waiting across real frames cannot invoke renderer");
+        world[0]=new Object();driver.step();camera[0]=new Object();driver.step();
+        check(rendered[0]==0,"world/camera during GUI login are not sufficient");
+        // The fork can transition through a temporary different GUI wrapper; no immediate failure.
+        loading[0]=false;screen[0]=unrelated;tick[0]++;driver.step();
+        check(rendered[0]==0&&finished[0]==0&&gate.phase.equals("screen"),"foreign screen waits without rendering/dismissing");
+        screen[0]=input;driver.step();
+        check(rendered[0]==0&&gate.phase.equals("world"),"owned overlay is recognized but initial position packet still needed");
+        position[0]=true;driver.step();
+        check(rendered[0]==0&&gate.phase.equals("packets"),"deferred handshake packets block handoff");
+        deferred[0]=false;driver.step();driver.step();
+        check(rendered[0]==0&&gate.phase.equals("settling"),"render frames alone cannot satisfy normal client tick barrier");
+        // If a deferred packet temporarily returns, reset the barrier and wait an additional tick.
+        tick[0]++;deferred[0]=true;driver.step();deferred[0]=false;driver.step();driver.step();
+        check(rendered[0]==0,"packet deferral reset the stabilization window");
+        tick[0]++;camera[0]=new Object();driver.step();driver.step();
+        check(rendered[0]==0,"camera replacement reset the stabilization window");
+        tick[0]++;driver.step();driver.step();
+        check(gate.started()&&rendered[0]==1&&finished[0]==1,"exactly one hand-off with owned overlay including reentrant frames");
+        check(StartupGate.screen(unrelated,input,false)==StartupGate.ScreenKind.OTHER,"class equality does not grant overlay ownership");
+        check(StartupGate.screen(null,input,false)==StartupGate.ScreenKind.CLEAR,"no GUI is native viewer state");
+        StartupGate timeout=new StartupGate();timeout.opened(1);
+        try{timeout.ready(1+StartupGate.TIMEOUT_NS,0,null,null,false,false,StartupGate.ScreenKind.CLEAR,"fixture");throw new AssertionError();}
+        catch(StartupGate.Failure e){check("world_not_loaded".equals(e.code),"actual monotonic world timeout distinct");}
+        StartupGate other=new StartupGate();other.opened(1);
+        try{other.ready(1+StartupGate.TIMEOUT_NS,0,world[0],camera[0],true,false,StartupGate.ScreenKind.OTHER,"screen=fixture");throw new AssertionError();}
+        catch(StartupGate.Failure e){check("startup_screen_wait".equals(e.code)&&"screen=fixture".equals(e.diagnostic),"GUI timeout includes specific safe diagnostic");}
+        StartupGate packets=new StartupGate();packets.opened(1);
+        try{packets.ready(1+StartupGate.TIMEOUT_NS,0,world[0],camera[0],true,true,StartupGate.ScreenKind.OWNED_INPUT,"fixture");throw new AssertionError();}
+        catch(StartupGate.Failure e){check("startup_packets_wait".equals(e.code),"pending packets time out distinctly");}
+        StartupGate still=new StartupGate();still.opened(1);
+        try{still.ready(1+StartupGate.TIMEOUT_NS,0,world[0],camera[0],true,false,StartupGate.ScreenKind.CLEAR,"fixture");throw new AssertionError();}
+        catch(StartupGate.Failure e){check("startup_tick_wait".equals(e.code),"normal tick stall times out distinctly");}
+        FrameDriver cancelled=new FrameDriver();int[] ended={0};
+        cancelled.open(new FrameDriver.Job(){
+            public boolean ready() throws IOException{throw new InterruptedIOException("cancelled");}
+            public void render(){throw new AssertionError("rendered cancelled opening");}
+            public void finish(Exception failure){if(!(failure instanceof InterruptedIOException))throw new AssertionError();ended[0]++;}
+        });cancelled.step();cancelled.step();check(ended[0]==1,"startup cancellation finishes once");
+        // Late source times must be approached in bounded steps and cannot alter the native timeline.
+        WarmupGate warmup=new WarmupGate(3933,616000,0);
+        check(warmup.target==615000,"late seek stops before native first dispatch");
+        int steps=0,cursor=3933;
+        while(!warmup.reached()){
+            int next=warmup.next();
+            check(next>cursor&&next-cursor<=WarmupGate.STEP_MS&&next<=warmup.target,"monotonic bounded preseek");
+            warmup.advanced(next);cursor=next;steps++;
+        }
+        check(steps>1&&cursor==615000,"long seek reached target exactly");
+        StartupGate.checkPreroll(cursor,616000);
+        reject("non-complete native preseek rejected",()->new WarmupGate(3933,616000,0).advanced(3934));
+        reject("seek deadline",()->new WarmupGate(3933,616000,0).checkDeadline(WarmupGate.SEEK_LIMIT_NS));
+        warmup.posed(0);
+        check(!warmup.meshReady(100_000_000,true,60,true),"queue idle requires stable duration");
+        check(!warmup.meshReady(500_000_000,true,80,false),"busy renderer resets readiness");
+        check(!warmup.meshReady(800_000_000,true,104,true),"new quiet window");
+        check(warmup.meshReady(1_550_000_000L,true,104,true)&&warmup.warning().isEmpty(),"known stable visible meshes");
+        WarmupGate empty=new WarmupGate(4000,5000,0);empty.posed(0);
+        check(!empty.meshReady(2_000_000_000L,true,0,true),"empty visibility is not readiness");
+        check(empty.meshReady(WarmupGate.MESH_LIMIT_NS,true,0,true)&&empty.warning().equals("terrain_no_visible_geometry"),"bounded zero-geometry warning");
+        WarmupGate missing=new WarmupGate(4000,5000,0);missing.posed(0);
+        check(!missing.meshReady(2_999_999_999L,false,-1,false),"optional probe uses bounded fallback delay");
+        check(missing.meshReady(3_000_000_000L,false,-1,false)&&missing.warning().equals("terrain_probe_unavailable"),"unavailable probe warns rather than guessing");
+        class Options{public boolean pauseOnLostFocus=true;}
+        Options options=new Options();SessionFlag focus=new SessionFlag(options,Options.class.getField("pauseOnLostFocus"));
+        focus.acquire();focus.acquire();check(!options.pauseOnLostFocus,"owned job only overrides memory flag");
+        focus.release();focus.release();check(options.pauseOnLostFocus,"scope restores original true exactly once");
+        options.pauseOnLostFocus=false;focus.acquire();focus.release();check(!options.pauseOnLostFocus,"scope preserves originally disabled focus pause");
+        StartupGate.checkPreroll(4050,5000);
+        reject("renderer preroll may not rewind into login",()->StartupGate.checkPreroll(4051,5000));
+        StartupGate.checkPreroll(0,0);
+        int[] attempts={0};
+        DirectorQueue.onSharing(()->{if(++attempts[0]<3)throw new AccessDeniedException("status.json");});
+        check(attempts[0]==3,"short Windows status sharing race retries and recovers");
+        reject("bounded permanent access denial",()->DirectorQueue.onSharing(()->{throw new AccessDeniedException("denied");}));
+        int[] ordinary={0};
+        reject("no retry on unrelated I/O",()->DirectorQueue.onSharing(()->{ordinary[0]++;throw new NoSuchFileException("removed");}));
+        check(ordinary[0]==1,"unrelated failure not retried");
+    }
     static String queueSpec(String id){
         return keys().replace(ID,id).replace("1280","320").replace("720","180").replace("\"t\":3000","\"t\":1000");
     }
@@ -272,7 +365,7 @@ public final class BridgeContract {
             Files.write(q.root.resolve("enabled"),new byte[0]);
             t=q.prepareNext();
             check(t!=null && t.spec.id.equals(third) && q.start(t),"next job after cancel");
-            check(state(q,third).equals("rendering"),"actual job enters render state");
+            check(state(q,third).equals("preparing"),"launch handoff stays in preparation until world is ready");
             q.abandon(t,new IOException("test renderer error"));
             check(state(q,third).equals("failed") && !Files.exists(t.folder),"failed renderer retires copy");
             request(q,bad,queueSpec(bad).replace(bad,OTHER_ID));
@@ -282,6 +375,11 @@ public final class BridgeContract {
             // Original recording and already published output can never be replaced.
             Path untouched=q.out.resolve(noOverwrite+".mp4");
             Files.write(untouched,new byte[]{1,2,3,4});
+            String deniedId=UUID.randomUUID().toString();request(q,deniedId,queueSpec(deniedId));
+            DirectorQueue.Ticket deniedTicket=q.prepareNext();
+            q.abandon(deniedTicket,new AccessDeniedException(deniedTicket.folder.resolve("private-file-name").toString()));
+            String error=DirectorQueue.read(q.status.resolve(deniedId+".json"),65536);
+            check(error.contains("file_access_denied")&&error.contains("工作副本")&&!error.contains("private-file-name")&&!error.contains(instance.toString()),"access denial names location class, never private path");
             request(q,noOverwrite,queueSpec(noOverwrite));
             check(q.prepareNext()==null && state(q,noOverwrite).equals("failed") && Arrays.equals(Files.readAllBytes(untouched),new byte[]{1,2,3,4}),"refuse output overwrite");
             request(q,good,queueSpec(good));
@@ -349,6 +447,7 @@ public final class BridgeContract {
         }
         archiveTests(Paths.get(args[0]));
         mediaTests(Paths.get(args[0]));
+        startupTests();
         queueTests(Paths.get(args[0]).resolve("instance"),Paths.get(args[0]).resolve("example.mcpr"));
         System.out.println("bridge data checks: "+passed);
     }

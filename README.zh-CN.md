@@ -2,9 +2,12 @@
 
 把 Chronicle 事件、精确摄像机轨迹和真实 ReplayMod 导出接起来。渲染仍发生在游戏窗口，用的是你安装的材质、模型与光影；固定本地 FFmpeg 编成 H.264。**不是录屏、不是另造一个 MC 渲染器，也不是脱离客户端的后台 GPU 服务。** 不需要 OBS，也不用逐个进入回放点击“加入队列”。
 
+## 从 1.0.0 升级
+先暂停队列并关闭游戏；将旧的 **Director** JAR 移出 `mods`（不要移除 Chronicle 或 ReplayMod），再用下面的安装器安装 1.0.4。原录像、预设和历史任务不用迁移。安装后从主菜单重新提交一次低清预览，旧的失败记录不会被自动重跑。本次改为先正常打开回放、等待世界和摄像机初始化，再导出；Director 在作业期间临时关闭失焦暂停（不保存设置，结束即恢复）；不会自动关掉手动暂停菜单。导出前分段定位、预热首帧区块网格，不会改动镜头起止或输出时长；若渲染组件无法确认网格已就绪，任务会提示检查画面。世界尚未就绪的时间点不能作为镜头起点。
+
 ## 第一次使用：只做一个短预览
 1. 关闭游戏。解压**完整安装包**到普通目录（不需要解压到游戏目录）。需要能运行 Python 3.10 或以上；图形导演台需要标准安装中的 Tk，不使用 pip，不开网络端口。已有 Chronicle 记录 mod 不替换；仅用预设导出时不要求安装 Chronicle。
-2. 安装包中的 `mod/GTNH-Chronicle-Director-1.0.0.jar` 放到 GTNH 2.9.3 实例的 `mods/`，或双击 **Install-Director.cmd**，选含 `mods`、`replay_recordings` 的**版本实例目录**。不要把 ZIP 放入 mods，也不向服务器安装。本工具仅支持 [Strawxg 的 ReplayMod V2.0 官方发行](https://github.com/Strawxg/Replaymod-For-GTNH/releases/tag/V2.0)，识别实际加载的二进制，不凭文件名或“2.5.2”猜版本。
+2. 安装包中的 `mod/GTNH-Chronicle-Director-1.0.4.jar` 放到 GTNH 2.9.3 实例的 `mods/`，或双击 **Install-Director.cmd**，选含 `mods`、`replay_recordings` 的**版本实例目录**。不要把 ZIP 放入 mods，也不向服务器安装。本工具仅支持 [Strawxg 的 ReplayMod V2.0 官方发行](https://github.com/Strawxg/Replaymod-For-GTNH/releases/tag/V2.0)，识别实际加载的二进制，不凭文件名或“2.5.2”猜版本。
 3. 沿用已经能渲染的 FFmpeg。在实例内 `ffmpeg/ffmpeg-9.1-essentials_build/bin/`、`ffmpeg/bin/` 或 `ffmpeg/` 中准备**同目录**的 `ffmpeg.exe` 和 `ffprobe.exe`。不修改全局 PATH，不需要管理员权限。
 4. 启动实例，停在 GTNH **主菜单**。双击解压目录内 **Director.cmd**，选相同实例，点“检查环境”。从“录像预设”选择一份**已正常封档**的 `.mcpr` 和已保存的短预设，点“生成低清预览”，再点“启用队列”。默认不会擅自断开服务器、加载存档或关闭你手动打开的回放。
 5. 状态“完成”后打开成片，确认**真能看到主体且动作发生在预期时刻**。尺寸/帧数通过不等于构图通过。预览与正式渲染各是一个独立作业；选好镜头后再提交正式渲染。去玩游戏前，点“暂停队列”；不会进入下一个镜头。

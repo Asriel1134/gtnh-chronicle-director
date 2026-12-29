@@ -11,7 +11,7 @@ import subprocess
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-NAME = "GTNH-Chronicle-Director-1.0.0.jar"
+NAME = "GTNH-Chronicle-Director-1.0.4.jar"
 
 
 def verify(artifact):
@@ -33,7 +33,7 @@ def verify(artifact):
             if len(data) < 8 or data[:4] != b"\xca\xfe\xba\xbe" or struct.unpack(">H", data[6:8])[0] != 52:
                 raise ValueError(f"Non-Java-8 classfile: {name}")
         meta = json.loads(jar.read("mcmod.info"))
-        if len(meta) != 1 or meta[0]["modid"] != "chronicle_director" or meta[0]["version"] != "1.0.0":
+        if len(meta) != 1 or meta[0]["modid"] != "chronicle_director" or meta[0]["version"] != "1.0.4":
             raise ValueError("Unexpected mod metadata")
     print("RELEASE_JAR_OK", artifact.name, f"{len(classes)} Java 8 classes",
           artifact.stat().st_size, hashlib.sha256(artifact.read_bytes()).hexdigest())
@@ -53,7 +53,7 @@ def main():
     gradle = [str(args.gradle.resolve())] if args.gradle else (
         ["cmd", "/d", "/c", str(ROOT / "gradlew.bat")] if os.name == "nt" else [str(ROOT / "gradlew")])
     env = os.environ.copy()
-    env["VERSION"] = "1.0.0"
+    env["VERSION"] = "1.0.4"
     cmd = gradle + ["--no-configuration-cache", "--console=plain", "reobfJar"]
     if args.offline:
         cmd.append("--offline")
