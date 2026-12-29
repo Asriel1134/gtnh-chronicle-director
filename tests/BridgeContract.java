@@ -218,22 +218,52 @@ public final class BridgeContract {
     }
     static String uuid(int n){return String.format(Locale.ROOT,"00000000-0000-4000-8000-%012d",n);}
     static void startupTests() throws Exception {
-        StartupGate gate=new StartupGate();FrameDriver driver=new FrameDriver();boolean[] world={false},camera={false},loading={true};
-        long[] now={0};int[] rendered={0},finished={0};
+        StartupGate gate=new StartupGate();FrameDriver driver=new FrameDriver();
+        Object[] world={null},camera={null},screen={new Object()};
+        Object input=new Object(),unrelated=new Object();
+        boolean[] position={false},deferred={true},loading={true};
+        long[] now={0},tick={0};int[] rendered={0},finished={0};
         gate.opened(now[0]);
         driver.open(new FrameDriver.Job(){
-            public boolean ready() throws Exception{return gate.ready(now[0],world[0],camera[0],loading[0]);}
+            public boolean ready()throws Exception{return gate.ready(now[0],tick[0],world[0],camera[0],position[0],
+                    deferred[0],StartupGate.screen(screen[0],input,loading[0]),"fixture");}
             public void render(){driver.step();rendered[0]++;}
             public void finish(Exception failure){if(failure!=null)throw new AssertionError(failure);finished[0]++;}
         });
-        for(int i=0;i<200;i++){now[0]+=50_000_000;driver.step();}
+        for(int i=0;i<200;i++){now[0]+=50_000_000;tick[0]++;driver.step();}
         check(rendered[0]==0&&finished[0]==0,"waiting across real frames cannot invoke renderer");
-        world[0]=true;driver.step();camera[0]=true;driver.step();
+        world[0]=new Object();driver.step();camera[0]=new Object();driver.step();
         check(rendered[0]==0,"world/camera during GUI login are not sufficient");
-        loading[0]=false;driver.step();driver.step();
-        check(gate.started()&&rendered[0]==1&&finished[0]==1,"exactly one hand-off, including reentrant frames");
+        // The fork can transition through a temporary different GUI wrapper; no immediate failure.
+        loading[0]=false;screen[0]=unrelated;tick[0]++;driver.step();
+        check(rendered[0]==0&&finished[0]==0&&gate.phase.equals("screen"),"foreign screen waits without rendering/dismissing");
+        screen[0]=input;driver.step();
+        check(rendered[0]==0&&gate.phase.equals("world"),"owned overlay is recognized but initial position packet still needed");
+        position[0]=true;driver.step();
+        check(rendered[0]==0&&gate.phase.equals("packets"),"deferred handshake packets block handoff");
+        deferred[0]=false;driver.step();driver.step();
+        check(rendered[0]==0&&gate.phase.equals("settling"),"render frames alone cannot satisfy normal client tick barrier");
+        // If a deferred packet temporarily returns, reset the barrier and wait an additional tick.
+        tick[0]++;deferred[0]=true;driver.step();deferred[0]=false;driver.step();driver.step();
+        check(rendered[0]==0,"packet deferral reset the stabilization window");
+        tick[0]++;camera[0]=new Object();driver.step();driver.step();
+        check(rendered[0]==0,"camera replacement reset the stabilization window");
+        tick[0]++;driver.step();driver.step();
+        check(gate.started()&&rendered[0]==1&&finished[0]==1,"exactly one hand-off with owned overlay including reentrant frames");
+        check(StartupGate.screen(unrelated,input,false)==StartupGate.ScreenKind.OTHER,"class equality does not grant overlay ownership");
+        check(StartupGate.screen(null,input,false)==StartupGate.ScreenKind.CLEAR,"no GUI is native viewer state");
         StartupGate timeout=new StartupGate();timeout.opened(1);
-        reject("actual monotonic timeout",()->timeout.ready(1+StartupGate.TIMEOUT_NS,false,false,true));
+        try{timeout.ready(1+StartupGate.TIMEOUT_NS,0,null,null,false,false,StartupGate.ScreenKind.CLEAR,"fixture");throw new AssertionError();}
+        catch(StartupGate.Failure e){check("world_not_loaded".equals(e.code),"actual monotonic world timeout distinct");}
+        StartupGate other=new StartupGate();other.opened(1);
+        try{other.ready(1+StartupGate.TIMEOUT_NS,0,world[0],camera[0],true,false,StartupGate.ScreenKind.OTHER,"screen=fixture");throw new AssertionError();}
+        catch(StartupGate.Failure e){check("startup_screen_wait".equals(e.code)&&"screen=fixture".equals(e.diagnostic),"GUI timeout includes specific safe diagnostic");}
+        StartupGate packets=new StartupGate();packets.opened(1);
+        try{packets.ready(1+StartupGate.TIMEOUT_NS,0,world[0],camera[0],true,true,StartupGate.ScreenKind.OWNED_INPUT,"fixture");throw new AssertionError();}
+        catch(StartupGate.Failure e){check("startup_packets_wait".equals(e.code),"pending packets time out distinctly");}
+        StartupGate still=new StartupGate();still.opened(1);
+        try{still.ready(1+StartupGate.TIMEOUT_NS,0,world[0],camera[0],true,false,StartupGate.ScreenKind.CLEAR,"fixture");throw new AssertionError();}
+        catch(StartupGate.Failure e){check("startup_tick_wait".equals(e.code),"normal tick stall times out distinctly");}
         FrameDriver cancelled=new FrameDriver();int[] ended={0};
         cancelled.open(new FrameDriver.Job(){
             public boolean ready() throws IOException{throw new InterruptedIOException("cancelled");}

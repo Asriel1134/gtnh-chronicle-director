@@ -61,7 +61,7 @@ jobs:
           $src = "src/main/java/cn/gtnh/chronicle/director"
           $out = Join-Path $env:RUNNER_TEMP "director-sharing-classes"
           New-Item -ItemType Directory -Path $out | Out-Null
-          javac --release 8 -encoding UTF-8 -d $out "$src/DirectorQueue.java" "$src/Archive.java" "$src/JobSpec.java" "$src/Json.java" "$src/Media.java" tests/WindowsSharingContract.java
+          javac --release 8 -encoding UTF-8 -d $out "$src/DirectorQueue.java" "$src/Archive.java" "$src/JobSpec.java" "$src/Json.java" "$src/Media.java" "$src/StartupGate.java" tests/WindowsSharingContract.java
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           java -ea -cp $out cn.gtnh.chronicle.director.WindowsSharingContract
   publish:

@@ -15,6 +15,12 @@
 7. `renderVideo` 返回值、`getFramesDone()` / `getTotalFrames()` 以及 `FFmpegWriter.process.exitValue()` 均检查；外层队列另用 FFprobe 验证成片视频轨、编码、尺寸、时长与帧数。只有通过后才发布到成片目录。
 8. 只调用本任务所打开 `ReplayHandler.endReplay()`。此原生方法保存并关闭**副本**、终止 ReplaySender、释放回放世界、恢复计时器、清除原生 handler。恢复原来实际的游戏主菜单、音量与调试显示状态。不会结束用户别的回放或真实世界。
 
+## V2.0 原生界面与暂存包
+
+`AbstractGuiOverlay.updateUserInputGui()` 在渲染叠加层时可能把其私有 `userInputGuiScreen` 安装到 MC 的 currentScreen。该内部对象由当前任务的 handler.getOverlay() 持有；1.0.2 只接受对象身份相同的叠加层实例或空界面。即使名字相同的其他 GUI 也不能授权渲染。其余 GUI 在原生客户端帧中继续运行，不通过 Director 强制关闭以触发渲染。超时或取消依法清理本任务自己的回放；不会关闭已替换的 handler 或真实游戏世界。
+
+`FullReplaySender.hasWorldLoaded` 在 S08 初始位置包分支置位。GTNH fork 的 `com.gtnh.replaycompat.util.NullWorldGuard.hasDeferred()` 暴露尚待重新排入的网络包。1.0.2 要求真实世界、摄像机、初始位置和未暂存数据且存在后续真实 ClientTickEvent，之后才切换同步渲染。任一条件变化会重置稳定性检查。诊断仅含 GUI 类名、启动状态、时间戳与布尔标记，不打印世界坐标、网络数据或文件路径。
+
 ## 取消与故障
 
 原生 `VideoRenderer.cancel()` 触发 `FFmpegWriter.abort()` 和 `Pipeline.cancel()`。Director 只从 Minecraft 客户端线程发起取消：`VideoRenderer.updateForNextFrame` 内部调用正常 MC tick；忙碌分支在 FML ClientTickEvent 上报告进度并检测取消信号。信号来自本地文件队列。正常渲染过程中通常在随后的游戏帧生效；如果原生界面暂停、正在处理长时间的单个包或某驱动调用阻塞，不能保证立即生效。此时可用原生界面的取消按钮；任务会在恢复控制时丢弃取消镜头的未完成输出。

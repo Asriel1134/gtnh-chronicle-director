@@ -150,6 +150,7 @@ final class DirectorQueue implements Closeable {
         IOException denied=null;
         for(Throwable cause=e;cause!=null;cause=cause.getCause())if(cause instanceof IOException && sharing((IOException)cause)){denied=(IOException)cause;break;}
         if(denied!=null){code="file_access_denied";m=stage+"："+location(denied)+"被拒绝访问。请关闭占用该文件的程序，确认实例目录可读写后再试。";}
+        else if(e instanceof StartupGate.Failure){code=((StartupGate.Failure)e).code;}
         else if(e instanceof NoSuchFileException){code="missing_local_file";m="指定回放或其本地工作文件不存在。请刷新录像列表后重新提交。";}
         else if(m!=null){
             if(m.startsWith("Recording/client mod mismatch")){code="mod_mismatch";m="回放录制时的模组缺失或版本不同。请使用录制时的 GTNH 实例与模组组合。";}
@@ -166,7 +167,9 @@ final class DirectorQueue implements Closeable {
         // Never echo arbitrary game/replay packet data, FFmpeg command lines or connection details.
         boolean own=!"job_failed".equals(code)||e.getClass()==IOException.class||e instanceof IllegalArgumentException||e instanceof InterruptedIOException;
         if(!own||m==null||m.isEmpty()||m.length()>180||m.contains("://")||m.indexOf('\\')>=0||m.indexOf('/')>=0||m.contains("\n"))m="请检查回放、镜头预设、FFmpeg 和可用空间（"+e.getClass().getSimpleName()+"）";
-        info(id,c?"cancelled":"failed",c?"任务已取消；未发布不完整的视频。":m,Json.obj("code",c?"cancelled":code));retire(id);
+        Map<String,Object> details=Json.obj("code",c?"cancelled":code);
+        if(!c&&e instanceof StartupGate.Failure)details.put("startup",((StartupGate.Failure)e).diagnostic);
+        info(id,c?"cancelled":"failed",c?"任务已取消；未发布不完整的视频。":m,details);retire(id);
     }
     void retire(String id)throws IOException{
         Path req=running.resolve(id+".json"),past=history.resolve(id+".json");
