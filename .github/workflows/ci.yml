@@ -36,6 +36,8 @@ jobs:
         run: python tests/check_bridge.py
       - name: Official reobfuscated mod JAR
         run: python build_release.py
+      - name: Native ReplayMod first-camera pose contract
+        run: python tests/check_initial_pose.py --release-jar dist/*.jar
       - name: Package distribution
         run: python package.py dist/*.jar release/ship
       - name: Validate publication assets and generate checksums

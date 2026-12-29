@@ -38,6 +38,7 @@ final class ReplayAdapter {
     private static volatile boolean healthy = true;
     private static Active active;
     private static final String BASE = "com.replaymod.";
+    private static final String CAMERA_POSITION="camera:position", CAMERA_ROTATION="camera:rotation";
     private static final String OUTPUT_NAME = "[A-Za-z0-9][A-Za-z0-9._-]{0,119}\\.mp4";
 
     private ReplayAdapter() { }
@@ -312,13 +313,9 @@ final class ReplayAdapter {
         private void applyInitialPose()throws Exception{
             // Apply only the two camera properties, not Timeline.applyToGame() (which
             // also advances its timestamp). The real first source/output frame is unchanged.
-            Class<?> property=cls(BASE+"replaystudio.pathing.property.Property");
-            Method get=timelineClass.getMethod("getValue",property,long.class);
-            Method apply=property.getMethod("applyToGame",Object.class,Object.class);
-            for(String key:new String[]{"position","rotation"}){
-                Object p=invoke(timelineClass.getMethod("getProperty",String.class),timeline,key);
-                invoke(apply,p,value(get,timeline,p,0L),ownedHandler);
-            }
+            InitialPose pose=resolveInitialPose(timelineClass,timeline);
+            pose.position.apply(ownedHandler);
+            pose.rotation.apply(ownedHandler);
         }
         private void resumeWarmupClock()throws Exception{
             if(warmupFrozen){
@@ -531,8 +528,8 @@ final class ReplayAdapter {
         Method getValue = timelineType.getMethod("getValue", propertyType, long.class);
         Method getProperty = timelineType.getMethod("getProperty", String.class);
         Object timestamp = invoke(getProperty, timeline, "timestamp");
-        Object position = invoke(getProperty, timeline, "camera:position");
-        Object rotation = invoke(getProperty, timeline, "camera:rotation");
+        Object position = invoke(getProperty, timeline, CAMERA_POSITION);
+        Object rotation = invoke(getProperty, timeline, CAMERA_ROTATION);
         Object interpolationFixed = invoke(getProperty, timeline, "interpolationFixed");
         if (timestamp == null || position == null || rotation == null) throw new IOException("Required camera/time properties missing");
         List<?> paths = (List<?>) invoke(timelineType.getMethod("getPaths"), timeline);
@@ -575,6 +572,47 @@ final class ReplayAdapter {
             checkTriple(value(getValue, timeline, rotation, at), true);
         }
         return frameCount;
+    }
+
+    // The external property IDs include their group ("camera:"); validation and the
+    // actual initial-pose handoff use the exact same identifiers.
+    static final class PosePart {
+        final String key;
+        final Object property,value;
+        final Method method;
+        PosePart(String key,Object property,Object value,Method method){
+            this.key=key;this.property=property;this.value=value;this.method=method;
+        }
+        void apply(Object handler)throws StartupGate.Failure{
+            try{invoke(method,property,value,handler);}
+            catch(Exception|LinkageError e){throw poseFailure("apply",key,e);}
+        }
+    }
+    static final class InitialPose {
+        final PosePart position,rotation;
+        InitialPose(PosePart p,PosePart r){position=p;rotation=r;}
+    }
+    static InitialPose resolveInitialPose(Class<?> timelineClass,Object timeline)throws StartupGate.Failure{
+        return new InitialPose(resolvePosePart(timelineClass,timeline,CAMERA_POSITION),resolvePosePart(timelineClass,timeline,CAMERA_ROTATION));
+    }
+    private static PosePart resolvePosePart(Class<?> timelineClass,Object timeline,String key)throws StartupGate.Failure{
+        try{
+            Class<?> property=cls(BASE+"replaystudio.pathing.property.Property");
+            Method getter=timelineClass.getMethod("getValue",property,long.class);
+            Method apply=property.getMethod("applyToGame",Object.class,Object.class);
+            Object p=invoke(timelineClass.getMethod("getProperty",String.class),timeline,key);
+            if(p==null)throw new IOException("Missing registered camera property");
+            Object initial=value(getter,timeline,p,0L);
+            return new PosePart(key,p,initial,apply);
+        }catch(Exception|LinkageError e){throw poseFailure("read",key,e);}
+    }
+    private static StartupGate.Failure poseFailure(String operation,String key,Throwable e){
+        boolean reading="read".equals(operation);
+        StartupGate.Failure failure=new StartupGate.Failure(reading?"warmup_pose_read":"warmup_pose_apply",
+                reading?"首帧预热：读取已注册的相机属性失败，未开始编码。":"首帧预热：将首帧机位应用到回放摄像机失败，未开始编码。",
+                "phase=initial_pose_"+operation+" key="+key+" errorType="+e.getClass().getSimpleName());
+        failure.initCause(e);
+        return failure;
     }
 
     private static Object value(Method getValue, Object timeline, Object property, long at) throws Exception {

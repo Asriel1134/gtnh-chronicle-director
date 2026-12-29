@@ -56,7 +56,7 @@ def prepare(cache, offline):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--artifact", type=Path, default=ROOT / "dist/GTNH-Chronicle-Director-1.0.3.jar")
+    p.add_argument("--artifact", type=Path, default=ROOT / "dist/GTNH-Chronicle-Director-1.0.4.jar")
     p.add_argument("--cache", type=Path, required=True)
     p.add_argument("--javac", required=True)
     p.add_argument("--java", action="append", required=True, help="Repeat for each Java 17/21/25 runtime")

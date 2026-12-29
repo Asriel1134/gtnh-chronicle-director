@@ -18,13 +18,13 @@ Director 是独立的 GTNH 2.9.3 客户端伴随模组，不替换 Chronicle 记
 Windows PowerShell:
 
     $env:JAVA_HOME = "C:\path\to\jdk25"
-    $env:VERSION = "1.0.3"
+    $env:VERSION = "1.0.4"
     .\gradlew.bat --no-configuration-cache reobfJar
 
 Linux/macOS:
 
     export JAVA_HOME=/path/to/jdk25
-    VERSION=1.0.3 ./gradlew --no-configuration-cache reobfJar
+    VERSION=1.0.4 ./gradlew --no-configuration-cache reobfJar
 
 如 Gradle 无法检测本地其他 JDK，可增加 参数（路径逗号分隔）：
 
@@ -36,7 +36,7 @@ Linux/macOS:
 
 ### 独立复核
 
-    python build_release.py --verify dist/GTNH-Chronicle-Director-1.0.3.jar
+    python build_release.py --verify dist/GTNH-Chronicle-Director-1.0.4.jar
 
 对 Forge 1614 实际 ASM 发现及禁用状态下 ClientTickEvent 订阅分派，以及 GTNH 2.9.3 lwjgl3ify 3.1.0 内置真实 RFB 1.1.1 类加载器：
 

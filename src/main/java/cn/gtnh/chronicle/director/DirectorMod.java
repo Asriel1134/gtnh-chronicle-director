@@ -16,7 +16,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-@Mod(modid="chronicle_director",name="GTNH Chronicle Director",version="1.0.3",acceptedMinecraftVersions="[1.7.10]",acceptableRemoteVersions="*")
+@Mod(modid="chronicle_director",name="GTNH Chronicle Director",version="1.0.4",acceptedMinecraftVersions="[1.7.10]",acceptableRemoteVersions="*")
 public final class DirectorMod {
     private static final String PIN="00d7b2ef2f7c70ca2dc0d99028f7eaaeb2787076716406cc9f23d8502cb9bb09";
     private ScheduledExecutorService disk,pulse;
@@ -86,7 +86,7 @@ public final class DirectorMod {
     private synchronized void report(boolean force)throws IOException{
         DirectorQueue queue=q;long now=System.currentTimeMillis();if(queue==null||(!force&&now-heartbeat<5000))return;
         String state=!compatible?"unavailable":active.get()?("opening".equals(activity)?"opening":"rendering"):!queue.armed()?"paused":!mainMenu?"waiting_menu":activity;
-        DirectorQueue.write(queue.root.resolve("client.json"),Json.obj("schema",1,"version","1.0.3","state",state,"updatedMs",now,"compatible",compatible,"message",error));heartbeat=now;
+        DirectorQueue.write(queue.root.resolve("client.json"),Json.obj("schema",1,"version","1.0.4","state",state,"updatedMs",now,"compatible",compatible,"message",error));heartbeat=now;
     }
     private boolean atMenu()throws IllegalAccessException{
         if(world.get(mc)!=null)return false;Object gui=screen.get(mc);if(gui==null)return false;

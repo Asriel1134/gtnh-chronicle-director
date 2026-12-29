@@ -29,6 +29,8 @@ Angelica 2.2.53 官方二进制通过 `CeleritasWorldRenderer.getInstanceOrNull/
 
 游戏 GameSettings.pauseOnLostFocus (SRG field_82881_y，实际 Angelica FlybyRunner 也采用该字段) 仅在自有回放作业中暂时置为 false；不调用保存配置的方法。无关界面出现时释放覆盖，作业结束/异常/取消/失去控制权均恢复原设置，不自动关掉用户手动打开的暂停菜单。
 
+1.0.4 将预热与原有轨迹验证的属性 ID 统一为 `camera:position`、`camera:rotation`。新增 `tests/check_initial_pose.py`：在真实 V2.0 二进制创建原生线性插值时间轴，从发行版 Director 读取首帧属性并执行原生方法的 ReplayHandler 参数类型检查；实际移动摄像机仍需完整游戏客户端。此检查为自动构建必跑项。
+
 ## 取消与故障
 
 原生 `VideoRenderer.cancel()` 触发 `FFmpegWriter.abort()` 和 `Pipeline.cancel()`。Director 只从 Minecraft 客户端线程发起取消：`VideoRenderer.updateForNextFrame` 内部调用正常 MC tick；忙碌分支在 FML ClientTickEvent 上报告进度并检测取消信号。信号来自本地文件队列。正常渲染过程中通常在随后的游戏帧生效；如果原生界面暂停、正在处理长时间的单个包或某驱动调用阻塞，不能保证立即生效。此时可用原生界面的取消按钮；任务会在恢复控制时丢弃取消镜头的未完成输出。
