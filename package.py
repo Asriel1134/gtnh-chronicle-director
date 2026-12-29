@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse,hashlib,io,zipfile,os,stat
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-NAME="GTNH-Chronicle-Director-1.0.4.jar"
+NAME="GTNH-Chronicle-Director-1.1.0.jar"
 
 def digest(b):return hashlib.sha256(b).hexdigest()
 def scoped(files):

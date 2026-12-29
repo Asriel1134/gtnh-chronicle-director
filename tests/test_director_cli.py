@@ -131,6 +131,9 @@ class DirectorTests(unittest.TestCase):
         path=self.q.output(identifier)
         path.parent.mkdir(parents=True)
         path.write_bytes(b"test-output") # Test contract only, not MC rendering.
+        self.assertEqual(self.cli("output",identifier,ok=False).returncode,2)
+        director.publish(self.q.path("status",identifier),director.json_bytes({"id":identifier,"state":"succeeded",
+            "updatedMs":2,"message":"完成","output":path.relative_to(self.instance).as_posix()}),replace=True)
         self.assertEqual(self.cli("output",identifier)["path"],str(path))
 
     def test_explicit_keyframes_cli_and_json_playlist(self):

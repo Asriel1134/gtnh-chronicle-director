@@ -16,7 +16,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-@Mod(modid="chronicle_director",name="GTNH Chronicle Director",version="1.0.4",acceptedMinecraftVersions="[1.7.10]",acceptableRemoteVersions="*")
+@Mod(modid="chronicle_director",name="GTNH Chronicle Director",version="1.1.0",acceptedMinecraftVersions="[1.7.10]",acceptableRemoteVersions="*")
 public final class DirectorMod {
     private static final String PIN="00d7b2ef2f7c70ca2dc0d99028f7eaaeb2787076716406cc9f23d8502cb9bb09";
     private ScheduledExecutorService disk,pulse;
@@ -86,7 +86,7 @@ public final class DirectorMod {
     private synchronized void report(boolean force)throws IOException{
         DirectorQueue queue=q;long now=System.currentTimeMillis();if(queue==null||(!force&&now-heartbeat<5000))return;
         String state=!compatible?"unavailable":active.get()?("opening".equals(activity)?"opening":"rendering"):!queue.armed()?"paused":!mainMenu?"waiting_menu":activity;
-        DirectorQueue.write(queue.root.resolve("client.json"),Json.obj("schema",1,"version","1.0.4","state",state,"updatedMs",now,"compatible",compatible,"message",error));heartbeat=now;
+        DirectorQueue.write(queue.root.resolve("client.json"),Json.obj("schema",1,"version","1.1.0","state",state,"updatedMs",now,"compatible",compatible,"message",error));heartbeat=now;
     }
     private boolean atMenu()throws IllegalAccessException{
         if(world.get(mc)!=null)return false;Object gui=screen.get(mc);if(gui==null)return false;
@@ -97,6 +97,7 @@ public final class DirectorMod {
         }return false;
     }
     @SubscribeEvent public void tick(TickEvent.ClientTickEvent e){
+        if(e.phase==TickEvent.Phase.START){AudioBridge.clientTick();return;}
         if(e.phase!=TickEvent.Phase.END||failedInit)return;
         clientTick++;
         if(active.get()){ReplayAdapter.poll();return;}
@@ -109,7 +110,7 @@ public final class DirectorMod {
             // Repeat after the ready handshake. Only the render thread can ever call the replay adapter.
             if(!atMenu())throw new IOException("当前不是空闲主菜单，未打开回放");
             frames=0;total=0;cancelActive=false;startupPhase="world";activity="opening";
-            final ReplayAdapter.Session session=ReplayAdapter.open(t.copy,t.preset,t.film,t.media,t.spec.width,t.spec.height,t.spec.fps,t.spec.mbps,new ReplayAdapter.Watch(){
+            final ReplayAdapter.Session session=ReplayAdapter.open(t.copy,t.preset,t.film,t.media,t.spec.width,t.spec.height,t.spec.fps,t.spec.mbps,t.spec.gameAudio?t.wav:null,new ReplayAdapter.Watch(){
                 public boolean cancelled(){return cancelActive;}
                 public void progress(int done,int size){frames=done;total=size;}
                 public void startup(String phase){startupPhase=phase;}
@@ -118,7 +119,7 @@ public final class DirectorMod {
             frameDriver.open(new FrameDriver.Job(){
                 public boolean ready()throws Exception{return session.ready(clientTick);}
                 public void render()throws Exception{activity="rendering";t.stage="渲染镜头";session.renderReady();}
-                public void finish(Exception failure){DirectorMod.this.finish(queue,t,session.close(failure));}
+                public void finish(Exception failure){Exception closed=session.close(failure);t.audioEvidence=session.audioEvidence;DirectorMod.this.finish(queue,t,closed);}
             });
             handedOff=true;
         }catch(Exception ex){

@@ -7,6 +7,7 @@ Never starts Minecraft, opens a live world, connects to a server, or changes a r
 from __future__ import annotations
 
 import argparse
+from array import array
 import hashlib
 import json
 import math
@@ -15,8 +16,8 @@ import sys
 import subprocess
 import zipfile
 
-from director import Queue, TERMINAL, validate_timeline, DirectorError
-from shots import PlanningError, executable, run_media, video_probe, write_new_json
+from director import Queue, TERMINAL, checked_audio, validate_timeline, DirectorError
+from shots import PlanningError, executable, run_media, check_game_track, video_probe, write_new_json
 
 
 def digest(path):
@@ -71,7 +72,28 @@ def require_heartbeat(queue):
         raise PlanningError("未收到兼容且暂停状态的游戏客户端新鲜心跳；请启动正确客户端，关闭当前回放/退出世界并等待主菜单")
 
 
-def canary(queue, replay, preset, output, ffmpeg, ffprobe, timeout, *, arm=False):
+def decoded_audio(ffmpeg, path, duration, proof, *, expect_audible=False):
+    # Only the isolated 1–15s canary is decoded to memory.
+    proc = subprocess.run([ffmpeg,"-hide_banner","-nostdin","-v","error","-protocol_whitelist","file",
+        "-f","mov","-enable_drefs","0","-use_absolute_path","0","-i",str(path),"-map","0:a:0",
+        "-t","16","-vn","-sn","-dn","-ac","2","-ar","48000","-f","s16le","pipe:1"],
+        stdin=subprocess.DEVNULL,capture_output=True,timeout=90,check=False)
+    n=len(proc.stdout)
+    if proc.returncode or n%4 or abs(n//4-round(duration*48000))>1024:
+        raise PlanningError("实际 AAC 解码失败或采样时长与画面不符")
+    samples=array("h");samples.frombytes(proc.stdout)
+    if sys.byteorder!="little":samples.byteswap()
+    peak=max((abs(s) for s in samples), default=0)
+    if proof.get("silent") and peak!=0:
+        raise PlanningError("WAV 被标为静默，但实际 AAC 解码有信号")
+    if expect_audible and (proof.get("silent") or peak<16):
+        raise PlanningError("本段没有可核验的有效声级；请选择有清晰动作声的片段，确认游戏音量后重试")
+    return {"decodedFrames":n//4,"peakPcm16":peak,"silent":proof.get("silent"),"expectAudible":expect_audible}
+
+
+def canary(queue, replay, preset, output, ffmpeg, ffprobe, timeout, *, arm=False, audio="off", expect_audible=False):
+    if audio not in ("off","game") or (expect_audible and audio!="game"):
+        raise PlanningError("--expect-audible 仅用于 --audio game")
     if not arm:
         raise PlanningError("请先退到游戏主菜单并显式添加 --arm，才会提交短片与启用队列")
     if queue.armed():
@@ -93,7 +115,7 @@ def canary(queue, replay, preset, output, ffmpeg, ffprobe, timeout, *, arm=False
             raise PlanningError("录像校验期间队列状态变化，验收未启动")
         require_heartbeat(queue)
         job = queue.submit([{"schema":1,"replay":replay,"preset":preset,"label":"Director-canary",
-                             "render":{"width":640,"height":360,"fps":24,"mbps":3}}],preview=True)[0]
+                             "render":{"width":640,"height":360,"fps":24,"mbps":3,**({"audio":"game"} if audio=="game" else {})}}],preview=True)[0]
         print(f"验收任务 ID: {job}",flush=True)
         # This explicit operator action authorizes one isolated render, not unrelated jobs.
         if queue.armed() or any(s["state"] not in TERMINAL and s.get("id")!=job for s in queue.listing()):
@@ -107,8 +129,14 @@ def canary(queue, replay, preset, output, ffmpeg, ffprobe, timeout, *, arm=False
         armed = False
         if not done or status["state"] != "succeeded":
             raise PlanningError("客户端未报告成功；查看任务状态与游戏本地日志")
-        path = queue.output(job)
+        path = queue.output(job, audio_mode=audio)
         video = video_probe(ffprobe,path)
+        check_game_track(video,audio)
+        sound = {"mode":audio}
+        if audio == "game":
+            info = checked_audio(queue,queue.request(job),status)
+            sound.update(decoded_audio(ffmpeg,path,video["duration"],info["audio"],expect_audible=expect_audible))
+            sound["wav"] = info["wav"]
         actual_frames = int(video.get("nb_frames") or "0")
         expected = end*24/1000
         if (video["codec_name"]!="h264" or video["width"]!=640 or video["height"]!=360 or
@@ -121,8 +149,8 @@ def canary(queue, replay, preset, output, ffmpeg, ffprobe, timeout, *, arm=False
         # Local report; no visual content is uploaded.
         report = {"jobId":job,"state":"technical_check_passed_review_visuals",
                   "expectedDurationMs":end,"replayUnchanged":True,"replaySha256":after,
-                  "video":video,"frames":frames,"output":path.name,
-                  "note":"实际客户端成功状态、原录像未改变、MP4技术信息及首中末帧通过；画面与动作须人工复核。"}
+                  "video":video,"frames":frames,"output":str(path),"sound":sound,
+                  "note":"实际客户端成功状态、原录像未改变、MP4技术信息及首中末帧通过；画面、动作及所选游戏声音是否符合场景须人工复核。"}
         write_new_json(output/"report.json",report)
         return report
     finally:
@@ -155,6 +183,8 @@ def main(argv=None):
     p.add_argument("--timeout",type=float,default=300)
     p.add_argument("--ffmpeg")
     p.add_argument("--ffprobe")
+    p.add_argument("--audio",choices=("off","game"),default="off",help="game=验收真实音轨和独立 WAV")
+    p.add_argument("--expect-audible",action="store_true",help="仅用于已知有动作声的片段；静音则不通过")
     p.add_argument("--arm",action="store_true",help="已确认游戏主菜单，授权启动这一个验收任务")
     a=p.parse_args(argv)
     try:
@@ -165,7 +195,7 @@ def main(argv=None):
         q=Queue(a.instance)
         print(json.dumps(canary(q,a.replay,a.preset,a.report,
                     binary(q.instance,a.ffmpeg,"ffmpeg"),binary(q.instance,a.ffprobe,"ffprobe"),
-                    a.timeout,arm=a.arm),ensure_ascii=False))
+                    a.timeout,arm=a.arm,audio=a.audio,expect_audible=a.expect_audible),ensure_ascii=False))
         return 0
     except KeyboardInterrupt:
         print("已请求取消此验收任务；请确认客户端状态。",file=sys.stderr)

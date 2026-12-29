@@ -18,13 +18,13 @@ Director 是独立的 GTNH 2.9.3 客户端伴随模组，不替换 Chronicle 记
 Windows PowerShell:
 
     $env:JAVA_HOME = "C:\path\to\jdk25"
-    $env:VERSION = "1.0.4"
+    $env:VERSION = "1.1.0"
     .\gradlew.bat --no-configuration-cache reobfJar
 
 Linux/macOS:
 
     export JAVA_HOME=/path/to/jdk25
-    VERSION=1.0.4 ./gradlew --no-configuration-cache reobfJar
+    VERSION=1.1.0 ./gradlew --no-configuration-cache reobfJar
 
 如 Gradle 无法检测本地其他 JDK，可增加 参数（路径逗号分隔）：
 
@@ -36,10 +36,14 @@ Linux/macOS:
 
 ### 独立复核
 
-    python build_release.py --verify dist/GTNH-Chronicle-Director-1.0.4.jar
+    python build_release.py --verify dist/GTNH-Chronicle-Director-1.1.0.jar
 
 对 Forge 1614 实际 ASM 发现及禁用状态下 ClientTickEvent 订阅分派，以及 GTNH 2.9.3 lwjgl3ify 3.1.0 内置真实 RFB 1.1.1 类加载器：
 
     python tests/runtime/run.py --cache /path/to/test-cache --javac /path/to/jdk25/bin/javac --java /path/to/jdk17/bin/java --java /path/to/jdk21/bin/java --java /path/to/jdk25/bin/java
 
 首次运行运行时测试需要下载官方已固定 SHA-256 的所有测试依赖，随后可 --offline。上述测试只证明真实发布版 Forge/RFB 能读取模组注解，并在禁用状态成功调用订阅函数；没有初始化 MC、连接服务器或生成影片。用户实机验收需在已安装 ReplayMod/FFmpeg/Director 的 GTNH 2.9.3 客户端空闲主菜单提交一个预览任务，并确认成片、摄像机、回放时钟和着色器显示。这与 Java 包装层测试、回放时间轴解析测试的证据层级不同，不能互相替代。
+
+### Optional game audio contracts (1.1.0)
+
+CI runs the real patched MC/ReplayMod ABI test against the release JAR, a sample-by-sample mixer test, and real-FFmpeg/decode + renderer/queue integration fixtures. The diagnostic test sounds are generated locally and are not music. Run `python tests/check_audio_abi.py --release-jar <release.jar>`, `python tests/check_offline_sound_mix.py --release-jar <release.jar>` and `python tests/check_game_audio.py --release-jar <release.jar>` with JDK 17+ and FFmpeg. These are not a substitute for the [real client canary](docs/AUDIO.md) on an actual recorded, audible moment.

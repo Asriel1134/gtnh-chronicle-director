@@ -42,7 +42,7 @@ def main():
         compiler=[javac] if javac else [java,"--module","jdk.compiler/com.sun.tools.javac.Main"]
         target=["--release","8"] if javac else ["-source","8","-target","8"]
         source=ROOT/"src/main/java/cn/gtnh/chronicle/director"
-        files=[source/(x+".java") for x in ("ReplayAdapter","StartupGate","WarmupGate","TerrainProbe","SessionFlag")]
+        files=[source/(x+".java") for x in ("ReplayAdapter","AudioBridge","AudioDecode","OfflineSoundMix","GameSoundCapture","StartupGate","WarmupGate","TerrainProbe","SessionFlag")]
         cp=[str(replay),str(gson)]
         if a.release_jar:
             cp.insert(0,str(a.release_jar.resolve(strict=True)))

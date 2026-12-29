@@ -41,7 +41,7 @@ public final class ForgeDiscovery {
         Class<?> modType = Class.forName(entry);
         Mod metadata = modType.getAnnotation(Mod.class);
         if (metadata == null || !"chronicle_director".equals(metadata.modid())
-            || !"1.0.4".equals(metadata.version()) || !"*".equals(metadata.acceptableRemoteVersions())
+            || !"1.1.0".equals(metadata.version()) || !"*".equals(metadata.acceptableRemoteVersions())
             || !"[1.7.10]".equals(metadata.acceptedMinecraftVersions())) {
             throw new AssertionError("Bad remote or version metadata");
         }

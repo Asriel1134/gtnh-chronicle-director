@@ -24,7 +24,7 @@ def main():
         print(f"Testing existing release binary SHA-256: {hashlib.sha256(release.read_bytes()).hexdigest()}", flush=True)
         cp = [str(release)]
         sources = []
-    sources += [ROOT / "tests/BridgeContract.java"]
+    sources += [ROOT / "tests/BridgeContract.java", ROOT / "tests/AudioExportContract.java"]
     with tempfile.TemporaryDirectory(prefix="chronicle-contract-") as tmp:
         d = pathlib.Path(tmp)
         classes = d / "classes"

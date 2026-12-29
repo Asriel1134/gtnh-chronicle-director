@@ -35,7 +35,7 @@ def main():
         src = root / 'src/main/java/cn/gtnh/chronicle/director/ReplayAdapter.java'
         test = root / 'tests/RenderSettingsContract.java'
         subprocess.run([str(javac), '-proc:none', '--release', '8', '-cp', cp,
-                        '-d', str(classes), str(src), str(src.with_name("StartupGate.java")), str(src.with_name("WarmupGate.java")),
+                        '-d', str(classes), str(src), *[str(src.with_name(n+".java")) for n in ("AudioBridge","AudioDecode","OfflineSoundMix","GameSoundCapture")], str(src.with_name("StartupGate.java")), str(src.with_name("WarmupGate.java")),
                         str(src.with_name("SessionFlag.java")), str(src.with_name("TerrainProbe.java")), str(test)], check=True)
         subprocess.run([str(java), '-cp', os.pathsep.join([cp, str(classes)]),
                         'cn.gtnh.chronicle.director.RenderSettingsContract', str(folder), str(a.ffmpeg.resolve())], check=True)
