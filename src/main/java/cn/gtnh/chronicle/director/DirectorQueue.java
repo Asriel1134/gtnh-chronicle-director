@@ -15,7 +15,7 @@ final class DirectorQueue implements Closeable {
     final FileChannel lockFile;final FileLock lock;
     static final class MissingMediaTools extends IOException {private static final long serialVersionUID=1L;MissingMediaTools(IOException e){super(e.getMessage(),e);}}
     static final class Ticket {
-        final JobSpec spec;final Path copy,film,media,folder;final String preset;final int duration;volatile String stage="打开回放";
+        final JobSpec spec;final Path copy,film,media,folder;final String preset;final int duration;volatile String stage="打开回放";volatile String warning="";
         Ticket(JobSpec s,Path folder,Path media,String preset,int duration){spec=s;this.folder=folder;this.media=media;this.preset=preset;this.duration=duration;copy=folder.resolve("scene.mcpr");film=folder.resolve("clip.mp4");}
     }
     DirectorQueue(Path instance)throws IOException{
@@ -125,7 +125,16 @@ final class DirectorQueue implements Closeable {
         t.stage="校验成片";Map<String,Object> proof=Media.verify(t.media,t.film,t.spec,t.duration);
         if(cancelled(id)){terminal(id,new InterruptedIOException("验收期间已取消，未发布"));return;}
         Path target=out.resolve(id+".mp4");if(Files.exists(target,NOFOLLOW_LINKS))throw new IOException("输出已存在，拒绝覆盖");
-        t.stage="发布成片";onSharing(()->Files.move(t.film,target));t.stage="写入任务状态";info(id,"succeeded","已核对 MP4 的 H.264 视频轨、尺寸、时长和帧数。",Json.obj("output","replay_videos/chronicle/"+id+".mp4","video",proof));
+        t.stage="发布成片";onSharing(()->Files.move(t.film,target));t.stage="写入任务状态";
+        Map<String,Object> details=Json.obj("output","replay_videos/chronicle/"+id+".mp4","video",proof);
+        String msg="已核对 MP4 的 H.264 视频轨、尺寸、时长和帧数。";
+        if(!t.warning.isEmpty()){
+            details.put("visualWarning",t.warning);
+            msg+="terrain_probe_unavailable".equals(t.warning)?" 未能检测区块网格队列；请查看首、中、末帧。":
+                 "terrain_no_visible_geometry".equals(t.warning)?" 预热时无可见区块几何；请先查看首帧是否为空画面。":
+                 " 区块网格预热未完全稳定；请先查看首、中、末帧。";
+        }
+        info(id,"succeeded",msg,details);
         // Proof and terminal status have committed. A cleanup error must never turn a verified success into failure.
         try{retire(id);}catch(IOException cleanup){System.err.println("[Chronicle Director] Completed export; cleanup will be retried on restart.");}
     }

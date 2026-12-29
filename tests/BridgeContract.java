@@ -270,6 +270,35 @@ public final class BridgeContract {
             public void render(){throw new AssertionError("rendered cancelled opening");}
             public void finish(Exception failure){if(!(failure instanceof InterruptedIOException))throw new AssertionError();ended[0]++;}
         });cancelled.step();cancelled.step();check(ended[0]==1,"startup cancellation finishes once");
+        // Late source times must be approached in bounded steps and cannot alter the native timeline.
+        WarmupGate warmup=new WarmupGate(3933,616000,0);
+        check(warmup.target==615000,"late seek stops before native first dispatch");
+        int steps=0,cursor=3933;
+        while(!warmup.reached()){
+            int next=warmup.next();
+            check(next>cursor&&next-cursor<=WarmupGate.STEP_MS&&next<=warmup.target,"monotonic bounded preseek");
+            warmup.advanced(next);cursor=next;steps++;
+        }
+        check(steps>1&&cursor==615000,"long seek reached target exactly");
+        StartupGate.checkPreroll(cursor,616000);
+        reject("non-complete native preseek rejected",()->new WarmupGate(3933,616000,0).advanced(3934));
+        reject("seek deadline",()->new WarmupGate(3933,616000,0).checkDeadline(WarmupGate.SEEK_LIMIT_NS));
+        warmup.posed(0);
+        check(!warmup.meshReady(100_000_000,true,60,true),"queue idle requires stable duration");
+        check(!warmup.meshReady(500_000_000,true,80,false),"busy renderer resets readiness");
+        check(!warmup.meshReady(800_000_000,true,104,true),"new quiet window");
+        check(warmup.meshReady(1_550_000_000L,true,104,true)&&warmup.warning().isEmpty(),"known stable visible meshes");
+        WarmupGate empty=new WarmupGate(4000,5000,0);empty.posed(0);
+        check(!empty.meshReady(2_000_000_000L,true,0,true),"empty visibility is not readiness");
+        check(empty.meshReady(WarmupGate.MESH_LIMIT_NS,true,0,true)&&empty.warning().equals("terrain_no_visible_geometry"),"bounded zero-geometry warning");
+        WarmupGate missing=new WarmupGate(4000,5000,0);missing.posed(0);
+        check(!missing.meshReady(2_999_999_999L,false,-1,false),"optional probe uses bounded fallback delay");
+        check(missing.meshReady(3_000_000_000L,false,-1,false)&&missing.warning().equals("terrain_probe_unavailable"),"unavailable probe warns rather than guessing");
+        class Options{public boolean pauseOnLostFocus=true;}
+        Options options=new Options();SessionFlag focus=new SessionFlag(options,Options.class.getField("pauseOnLostFocus"));
+        focus.acquire();focus.acquire();check(!options.pauseOnLostFocus,"owned job only overrides memory flag");
+        focus.release();focus.release();check(options.pauseOnLostFocus,"scope restores original true exactly once");
+        options.pauseOnLostFocus=false;focus.acquire();focus.release();check(!options.pauseOnLostFocus,"scope preserves originally disabled focus pause");
         StartupGate.checkPreroll(4050,5000);
         reject("renderer preroll may not rewind into login",()->StartupGate.checkPreroll(4051,5000));
         StartupGate.checkPreroll(0,0);

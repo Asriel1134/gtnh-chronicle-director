@@ -21,6 +21,14 @@
 
 `FullReplaySender.hasWorldLoaded` 在 S08 初始位置包分支置位。GTNH fork 的 `com.gtnh.replaycompat.util.NullWorldGuard.hasDeferred()` 暴露尚待重新排入的网络包。1.0.2 要求真实世界、摄像机、初始位置和未暂存数据且存在后续真实 ClientTickEvent，之后才切换同步渲染。任一条件变化会重置稳定性检查。诊断仅含 GUI 类名、启动状态、时间戳与布尔标记，不打印世界坐标、网络数据或文件路径。
 
+## 1.0.3 首帧预热与失焦
+
+使用原生 `FullReplaySender.sendPacketsTill(int)` 分段、单调推进至原生 VideoRenderer 首段 preroll 之前，每段最多20秒回放时间，段间返回正常客户端帧和 tick。首帧位置/旋转通过原生 CameraProperties.applyToGame 应用；不触及 TimestampProperty，也不修改时间轴、不输出预热帧。最后阶段临时暂停回放时间，使客户端自然绘制帧。渲染前恢复原生速度，再交给原来的 VideoRenderer 继续其 preroll 和所有输出帧。不会强制修改区块构建器或 OpenGL 状态。无法保证镜头开始前最后不足一秒内的维度或大量地形变化都已绘制；仍需实际预览。
+
+Angelica 2.2.53 官方二进制通过 `CeleritasWorldRenderer.getInstanceOrNull/getWorld/getRenderSectionManager` 获取当前渲染世界，验证 `getVisibleChunkCount()`（含实际几何的可见 section）、`isTerrainRenderComplete()` 和 ChunkBuilder.getBusyThreadCount()。只查询这些公开方法，不使工作线程阻塞。队列空闲、可见几何非零且后台线程无任务持续至少750ms 才进入导出。若 API 不可用，等待3秒自然帧后继续并标注视觉检查警告；若20秒仍未稳定，使用明确的警告而非声称所有网格已完整。源录制没有区块数据（例如超出录制范围）仍不可凭空恢复。
+
+游戏 GameSettings.pauseOnLostFocus (SRG field_82881_y，实际 Angelica FlybyRunner 也采用该字段) 仅在自有回放作业中暂时置为 false；不调用保存配置的方法。无关界面出现时释放覆盖，作业结束/异常/取消/失去控制权均恢复原设置，不自动关掉用户手动打开的暂停菜单。
+
 ## 取消与故障
 
 原生 `VideoRenderer.cancel()` 触发 `FFmpegWriter.abort()` 和 `Pipeline.cancel()`。Director 只从 Minecraft 客户端线程发起取消：`VideoRenderer.updateForNextFrame` 内部调用正常 MC tick；忙碌分支在 FML ClientTickEvent 上报告进度并检测取消信号。信号来自本地文件队列。正常渲染过程中通常在随后的游戏帧生效；如果原生界面暂停、正在处理长时间的单个包或某驱动调用阻塞，不能保证立即生效。此时可用原生界面的取消按钮；任务会在恢复控制时丢弃取消镜头的未完成输出。

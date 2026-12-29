@@ -30,6 +30,7 @@ final class ReplayAdapter {
         boolean cancelled();
         void progress(int frames, int total);
         default void startup(String phase) {}
+        default void warning(String code) {}
     }
 
     // An unexpected render failure may leave upstream GL/timer state half-set.
@@ -90,6 +91,12 @@ final class ReplayAdapter {
         Method hasDeferred;
         String lastStartupState="";
         int startupLogs;
+        WarmupGate warmup;
+        TerrainProbe terrain;
+        long lastSeekTick;
+        Object posedWorld,posedCamera;
+        boolean warmupFrozen;
+        double warmupSpeed=1.0;
         int expectedFrames, firstSource;
         boolean attemptedStart, rendererReturned, closed;
         final StartupGate gate = new StartupGate();
@@ -177,6 +184,7 @@ final class ReplayAdapter {
                 throw new IOException("Client left the idle main menu");
             }
             attemptedStart = true;
+            snapshot.focus.acquire(); // only in the owned job, before the first replay frame
             try {
                 ownedHandler = invoke(replayModClass.getMethod("startReplay", replayFileClass, boolean.class, boolean.class),
                         replayMod, replayFile, true, true);
@@ -231,9 +239,92 @@ final class ReplayAdapter {
                 startupLog(state);
             lastStartupState=state;
             String diagnostic=state+" clockMs="+invoke(senderClass.getMethod("currentTimeStamp"),sender);
-            boolean ready=gate.ready(System.nanoTime(),clientTick,w,camera,position,deferred,kind,diagnostic);
-            watch.startup(gate.phase);
-            return ready;
+            // Do not override settings while an unrelated UI is on screen; never dismiss
+            // an intentional pause or options menu. Re-acquire only when our replay resumes.
+            if(kind==StartupGate.ScreenKind.OTHER)snapshot.focus.release();
+            else snapshot.focus.acquire();
+            String uiPhase=kind==StartupGate.ScreenKind.OTHER?
+                    (!snapshot.foreground()?"foreground":name.equals("net.minecraft.client.gui.GuiIngameMenu")?"manual_pause":"screen"):null;
+            long now=System.nanoTime();
+            if(!gate.started()){
+                boolean ready=gate.ready(now,clientTick,w,camera,position,deferred,kind,diagnostic);
+                watch.startup(uiPhase==null?gate.phase:uiPhase);
+                if(!ready)return false;
+                // The native timeline player will also call setSyncModeAndWait. Doing so
+                // once here lets us feed bounded monotonic batches before encoder setup.
+                invoke(senderClass.getMethod("setSyncModeAndWait"),sender);
+                int primed=((Number)invoke(senderClass.getMethod("currentTimeStamp"),sender)).intValue();
+                warmup=new WarmupGate(primed,firstSource,now);
+                terrain=TerrainProbe.create();
+                lastSeekTick=clientTick;
+                startupLog("phase=preseek primedMs="+primed+" targetMs="+warmup.target+" firstSourceMs="+firstSource);
+                watch.startup("seek");
+                return false;
+            }
+            warmup.checkDeadline(now);
+            boolean sceneReady=(kind==StartupGate.ScreenKind.CLEAR||kind==StartupGate.ScreenKind.OWNED_INPUT)
+                    && w!=null&&camera!=null&&position&&!deferred;
+            if(!sceneReady){
+                if(warmup.hasPose()){
+                    if(w==null||camera==null||deferred)resumeWarmupClock();
+                    warmup.resetPose();
+                }
+                watch.startup(uiPhase!=null?uiPhase:deferred?"packets":"seek");
+                return false;
+            }
+            if(!warmup.reached()){
+                // A real normal tick between requests lets dimension/world transitions and
+                // deferred network packets settle; we never pump the whole recording at once.
+                if(clientTick==lastSeekTick)return false;
+                int next=warmup.next();
+                invoke(senderClass.getMethod("sendPacketsTill",int.class),sender,next);
+                warmup.advanced(((Number)invoke(senderClass.getMethod("currentTimeStamp"),sender)).intValue());
+                lastSeekTick=clientTick;
+                watch.startup("seek");
+                return false;
+            }
+            if(!warmup.hasPose()||w!=posedWorld||camera!=posedCamera){
+                // At least one normal tick after the final preseek packet. If a UI interrupted
+                // warmup while the native timer was frozen, briefly restore that timer first.
+                if(warmupFrozen){resumeWarmupClock();lastSeekTick=clientTick;warmup.resetPose();return false;}
+                if(clientTick==lastSeekTick)return false;
+                applyInitialPose();
+                warmupSpeed=((Number)invoke(senderClass.getMethod("getReplaySpeed"),sender)).doubleValue();
+                if(warmupSpeed<=0.0)warmupSpeed=1.0;
+                invoke(senderClass.getMethod("setReplaySpeed",double.class),sender,0.0);
+                warmupFrozen=true;
+                posedWorld=w;posedCamera=camera;
+                warmup.posed(now);
+                startupLog("phase=mesh_warmup replayMs="+warmup.target+" probe="+(terrain!=null));
+                watch.startup("warmup");
+                return false;
+            }
+            TerrainProbe.Sample sample=terrain==null?new TerrainProbe.Sample(false,-1,false,-1):terrain.sample(w);
+            watch.startup("warmup");
+            if(!warmup.meshReady(now,sample.known,sample.visible,sample.idle))return false;
+            startupLog("phase=mesh_ready visible="+sample.visible+" busy="+sample.busy+" idle="+sample.idle
+                    +" warning="+(warmup.warning().isEmpty()?"none":warmup.warning()));
+            if(!warmup.warning().isEmpty())watch.warning(warmup.warning());
+            resumeWarmupClock();
+            return true;
+        }
+
+        private void applyInitialPose()throws Exception{
+            // Apply only the two camera properties, not Timeline.applyToGame() (which
+            // also advances its timestamp). The real first source/output frame is unchanged.
+            Class<?> property=cls(BASE+"replaystudio.pathing.property.Property");
+            Method get=timelineClass.getMethod("getValue",property,long.class);
+            Method apply=property.getMethod("applyToGame",Object.class,Object.class);
+            for(String key:new String[]{"position","rotation"}){
+                Object p=invoke(timelineClass.getMethod("getProperty",String.class),timeline,key);
+                invoke(apply,p,value(get,timeline,p,0L),ownedHandler);
+            }
+        }
+        private void resumeWarmupClock()throws Exception{
+            if(warmupFrozen){
+                invoke(senderClass.getMethod("setReplaySpeed",double.class),sender,warmupSpeed);
+                warmupFrozen=false;
+            }
         }
 
         void renderReady() throws Exception {
@@ -245,8 +336,8 @@ final class ReplayAdapter {
                     || Boolean.TRUE.equals(invoke(integrated,mc)) || (gui!=null&&gui!=overlayInput))
                 throw new StartupGate.Failure("startup_handoff_changed",
                         "开始渲染前回放的世界、界面或控制权发生变化。","handoff=changed");
-            // Same hand-off as AbstractTimelinePlayer.start, after normal async login. Once sync,
-            // currentTimeStamp reports the actual last dispatched packet rather than a wall clock.
+            // Native renderer will re-enter the unchanged timeline and preroll at its original timestamp.
+            // Sync handoff is idempotent here; currentTimeStamp remains the actual packet clock.
             invoke(senderClass.getMethod("setSyncModeAndWait"),sender);
             int primed=((Number)invoke(senderClass.getMethod("currentTimeStamp"),sender)).intValue();
             startupLog("handoff=sync packetMs="+primed+" firstSourceMs="+firstSource);
@@ -342,6 +433,8 @@ final class ReplayAdapter {
                 healthy=false; pending=append(pending,new IOException("Replay cleanup incomplete; restart the client",e));
             }
             if (restore) try { snapshot.restore(); }
+            catch (Exception e) { healthy=false;pending=append(pending,e); }
+            try { snapshot.focus.release(); }
             catch (Exception e) { healthy=false;pending=append(pending,e); }
             return pending;
         }
@@ -543,6 +636,7 @@ final class ReplayAdapter {
         final Object settings;
         final Field debug;
         final boolean debugValue;
+        final SessionFlag focus;
         final Object[] categories;
         final float[] levels;
         final Method getLevel, setLevel;
@@ -550,12 +644,18 @@ final class ReplayAdapter {
             settings = field(mc.getClass(), "gameSettings", "field_71474_y").get(mc);
             debug = field(settings.getClass(), "showDebugInfo", "field_74330_P");
             debugValue = debug.getBoolean(settings);
+            // MCP 1.7.10/SRG field confirmed in Angelica 2.2.53 FlybyRunner.
+            focus = new SessionFlag(settings,field(settings.getClass(),"pauseOnLostFocus","field_82881_y"));
             Class<?> category = cls("net.minecraft.client.audio.SoundCategory");
             categories = category.getEnumConstants();
             levels = new float[categories.length];
             getLevel = method(settings.getClass(), category, "getSoundLevel", "func_151438_a");
             setLevel = method(settings.getClass(), new Class<?>[] {category, float.class}, "setSoundLevel", "func_151439_a");
             for (int i = 0; i < levels.length; i++) levels[i] = ((Number) invoke(getLevel, settings, categories[i])).floatValue();
+        }
+        boolean foreground(){
+            try{return Boolean.TRUE.equals(invoke(cls("org.lwjgl.opengl.Display").getMethod("isActive"),null));}
+            catch(Exception|LinkageError ignored){return true;}
         }
         void restore() throws Exception {
             debug.setBoolean(settings, debugValue);

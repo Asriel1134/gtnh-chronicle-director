@@ -16,7 +16,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-@Mod(modid="chronicle_director",name="GTNH Chronicle Director",version="1.0.2",acceptedMinecraftVersions="[1.7.10]",acceptableRemoteVersions="*")
+@Mod(modid="chronicle_director",name="GTNH Chronicle Director",version="1.0.3",acceptedMinecraftVersions="[1.7.10]",acceptableRemoteVersions="*")
 public final class DirectorMod {
     private static final String PIN="00d7b2ef2f7c70ca2dc0d99028f7eaaeb2787076716406cc9f23d8502cb9bb09";
     private ScheduledExecutorService disk,pulse;
@@ -63,7 +63,11 @@ public final class DirectorMod {
             if(t!=null&&("rendering".equals(activity)||"opening".equals(activity))){
                 cancelActive=queue.cancelled(t.spec.id);long now=System.currentTimeMillis();
                 if("opening".equals(activity)&&now-progressAt>=1500){
-                    String msg=cancelActive?"已请求取消。":"screen".equals(startupPhase)?"等待回放加载/交互界面自然退出。":
+                    String msg=cancelActive?"已请求取消。":"foreground".equals(startupPhase)?"游戏窗口有交互界面且未在前台，请切回游戏；如有暂停菜单请手动继续。":
+                            "manual_pause".equals(startupPhase)?"游戏处于暂停菜单，请手动返回回放，不会自动关闭菜单。":
+                            "seek".equals(startupPhase)?"已载入回放，正在分段推进至镜头前的场景。":
+                            "warmup".equals(startupPhase)?"正在首帧机位预热区块网格；尚未编码输出。":
+                            "screen".equals(startupPhase)?"等待回放加载/交互界面自然退出。":
                             "packets".equals(startupPhase)?"等待回放完成暂存网络包处理。":"settling".equals(startupPhase)?"回放已载入，等待正常游戏更新完成。":"等待回放世界、摄像机与初始位置。";
                     queue.info(t.spec.id,"preparing",msg,Json.obj("durationMs",t.duration,"startup",startupPhase));progressAt=now;
                 }else if(total>0&&now-progressAt>=1500){queue.info(t.spec.id,"rendering",cancelActive?"已请求取消；等待游戏渲染循环。":"正在游戏内渲染。",Json.obj("framesDone",frames,"framesTotal",total,"durationMs",t.duration));progressAt=now;}
@@ -82,7 +86,7 @@ public final class DirectorMod {
     private synchronized void report(boolean force)throws IOException{
         DirectorQueue queue=q;long now=System.currentTimeMillis();if(queue==null||(!force&&now-heartbeat<5000))return;
         String state=!compatible?"unavailable":active.get()?("opening".equals(activity)?"opening":"rendering"):!queue.armed()?"paused":!mainMenu?"waiting_menu":activity;
-        DirectorQueue.write(queue.root.resolve("client.json"),Json.obj("schema",1,"version","1.0.2","state",state,"updatedMs",now,"compatible",compatible,"message",error));heartbeat=now;
+        DirectorQueue.write(queue.root.resolve("client.json"),Json.obj("schema",1,"version","1.0.3","state",state,"updatedMs",now,"compatible",compatible,"message",error));heartbeat=now;
     }
     private boolean atMenu()throws IllegalAccessException{
         if(world.get(mc)!=null)return false;Object gui=screen.get(mc);if(gui==null)return false;
@@ -109,6 +113,7 @@ public final class DirectorMod {
                 public boolean cancelled(){return cancelActive;}
                 public void progress(int done,int size){frames=done;total=size;}
                 public void startup(String phase){startupPhase=phase;}
+                public void warning(String code){t.warning=code;}
             });
             frameDriver.open(new FrameDriver.Job(){
                 public boolean ready()throws Exception{return session.ready(clientTick);}
