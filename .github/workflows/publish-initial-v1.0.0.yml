@@ -1,0 +1,67 @@
+name: Publish authorized initial release v1.0.0
+on:
+  push:
+    branches: ['release/publish-v1.0.0']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  publish:
+    if: github.repository == 'Asriel1134/gtnh-chronicle-director' && github.ref == 'refs/heads/release/publish-v1.0.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: bootstrap-v1.0.0
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    env:
+      TARGET_SHA: 'fde02c2b2e059c425d5eb2ca1805b8a5c238e4d3'
+      SOURCE_RUN: '52429316017'
+      RELEASE_TAG: 'v1.0.0'
+      ASSET_NAME: 'director-build'
+    steps:
+      - name: Verify existing successful main-branch build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" > "$RUNNER_TEMP/source-run.json"
+          python - "$RUNNER_TEMP/source-run.json" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1]) as f:
+              run = json.load(f)
+          assert run["head_sha"] == os.environ["TARGET_SHA"]
+          assert run["head_branch"] == "main"
+          assert run["event"] == "push"
+          assert run["status"] == "completed" and run["conclusion"] == "success"
+          print("Verified successful main build:", run["id"], run["head_sha"])
+          PY
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$ASSET_NAME" --dir "$RUNNER_TEMP/release-assets"
+      - name: Verify exact artifact set and checksums
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-assets"
+          python - <<'PY'
+          from pathlib import Path
+          expected = {'GTNH-Chronicle-Director-1.0.0.jar', 'Chronicle-Director-Windows.zip', 'Chronicle-Director-Source.zip', 'SHA256SUMS.txt'}
+          actual = {p.name for p in Path(".").iterdir()}
+          assert actual == expected, (actual, expected)
+          assert all(Path(name).is_file() for name in expected)
+          lines = Path("SHA256SUMS.txt").read_text().splitlines()
+          listed = {line.split("  ", 1)[1] for line in lines}
+          assert listed == expected - {"SHA256SUMS.txt"}
+          PY
+          sha256sum --check --strict SHA256SUMS.txt
+      - name: Create exact version tag and publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-assets"
+          # Non-forced ref creation: never retag or overwrite an existing release.
+          # GITHUB_TOKEN-created tags do not initiate another workflow, so publish
+          # the already verified main artifact in this one authorized run.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$TARGET_SHA" --silent
+          gh release create "$RELEASE_TAG" ./* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "GTNH Chronicle Director $RELEASE_TAG" --notes "GTNH 2.9.3 local ReplayMod camera and rendering companion. This release includes the verified 1.0.0 mod JAR, Windows tool bundle, source archive and checksums. Requires the supported ReplayMod V2.0 fork and local FFmpeg; renders through the actual GTNH client, not a headless renderer. Build, packaging and automated tests passed; real-client automated GPU canary remains to be validated. See README.zh-CN.md."
