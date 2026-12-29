@@ -20,3 +20,10 @@ __pycache__/
 /saves/
 /gtnh-chronicle/
 *.jsonl
+
+# Local release/test output (do not stage real gameplay reports).
+/release/
+/first-review/
+/canary-review/
+/review-sheet/
+/.director-output/

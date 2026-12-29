@@ -7,3 +7,7 @@ Local ReplayMod camera, render queue, preview and editing companion for GT New H
 - Companion event recorder: [GTNH Chronicle](https://github.com/Asriel1134/gtnh-chronicle).
 
 The local GPU render canary still needs to be validated on a real GTNH client. Do not commit recordings, rendered video, private job queues or session data. Third-party notices are retained under `licenses/`.
+
+## Releases
+
+[Download official releases](https://github.com/Asriel1134/gtnh-chronicle-director/releases). Main branch commits and pull requests build, test and validate the distribution without publishing a Release. Push a matching stable version tag (`vMAJOR.MINOR.PATCH`) to publish the verified assets and automatic release notes; the workflow rejects malformed or mismatched tags. See [release procedure](CONTRIBUTING.md#releasing).
