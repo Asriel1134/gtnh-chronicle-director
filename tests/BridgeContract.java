@@ -217,6 +217,40 @@ public final class BridgeContract {
         return String.valueOf(Json.map(Json.parse(DirectorQueue.read(q.status.resolve(id+".json"),65536))).get("state"));
     }
     static String uuid(int n){return String.format(Locale.ROOT,"00000000-0000-4000-8000-%012d",n);}
+    static void startupTests() throws Exception {
+        StartupGate gate=new StartupGate();FrameDriver driver=new FrameDriver();boolean[] world={false},camera={false},loading={true};
+        long[] now={0};int[] rendered={0},finished={0};
+        gate.opened(now[0]);
+        driver.open(new FrameDriver.Job(){
+            public boolean ready() throws Exception{return gate.ready(now[0],world[0],camera[0],loading[0]);}
+            public void render(){driver.step();rendered[0]++;}
+            public void finish(Exception failure){if(failure!=null)throw new AssertionError(failure);finished[0]++;}
+        });
+        for(int i=0;i<200;i++){now[0]+=50_000_000;driver.step();}
+        check(rendered[0]==0&&finished[0]==0,"waiting across real frames cannot invoke renderer");
+        world[0]=true;driver.step();camera[0]=true;driver.step();
+        check(rendered[0]==0,"world/camera during GUI login are not sufficient");
+        loading[0]=false;driver.step();driver.step();
+        check(gate.started()&&rendered[0]==1&&finished[0]==1,"exactly one hand-off, including reentrant frames");
+        StartupGate timeout=new StartupGate();timeout.opened(1);
+        reject("actual monotonic timeout",()->timeout.ready(1+StartupGate.TIMEOUT_NS,false,false,true));
+        FrameDriver cancelled=new FrameDriver();int[] ended={0};
+        cancelled.open(new FrameDriver.Job(){
+            public boolean ready() throws IOException{throw new InterruptedIOException("cancelled");}
+            public void render(){throw new AssertionError("rendered cancelled opening");}
+            public void finish(Exception failure){if(!(failure instanceof InterruptedIOException))throw new AssertionError();ended[0]++;}
+        });cancelled.step();cancelled.step();check(ended[0]==1,"startup cancellation finishes once");
+        StartupGate.checkPreroll(4050,5000);
+        reject("renderer preroll may not rewind into login",()->StartupGate.checkPreroll(4051,5000));
+        StartupGate.checkPreroll(0,0);
+        int[] attempts={0};
+        DirectorQueue.onSharing(()->{if(++attempts[0]<3)throw new AccessDeniedException("status.json");});
+        check(attempts[0]==3,"short Windows status sharing race retries and recovers");
+        reject("bounded permanent access denial",()->DirectorQueue.onSharing(()->{throw new AccessDeniedException("denied");}));
+        int[] ordinary={0};
+        reject("no retry on unrelated I/O",()->DirectorQueue.onSharing(()->{ordinary[0]++;throw new NoSuchFileException("removed");}));
+        check(ordinary[0]==1,"unrelated failure not retried");
+    }
     static String queueSpec(String id){
         return keys().replace(ID,id).replace("1280","320").replace("720","180").replace("\"t\":3000","\"t\":1000");
     }
@@ -272,7 +306,7 @@ public final class BridgeContract {
             Files.write(q.root.resolve("enabled"),new byte[0]);
             t=q.prepareNext();
             check(t!=null && t.spec.id.equals(third) && q.start(t),"next job after cancel");
-            check(state(q,third).equals("rendering"),"actual job enters render state");
+            check(state(q,third).equals("preparing"),"launch handoff stays in preparation until world is ready");
             q.abandon(t,new IOException("test renderer error"));
             check(state(q,third).equals("failed") && !Files.exists(t.folder),"failed renderer retires copy");
             request(q,bad,queueSpec(bad).replace(bad,OTHER_ID));
@@ -282,6 +316,11 @@ public final class BridgeContract {
             // Original recording and already published output can never be replaced.
             Path untouched=q.out.resolve(noOverwrite+".mp4");
             Files.write(untouched,new byte[]{1,2,3,4});
+            String deniedId=UUID.randomUUID().toString();request(q,deniedId,queueSpec(deniedId));
+            DirectorQueue.Ticket deniedTicket=q.prepareNext();
+            q.abandon(deniedTicket,new AccessDeniedException(deniedTicket.folder.resolve("private-file-name").toString()));
+            String error=DirectorQueue.read(q.status.resolve(deniedId+".json"),65536);
+            check(error.contains("file_access_denied")&&error.contains("工作副本")&&!error.contains("private-file-name")&&!error.contains(instance.toString()),"access denial names location class, never private path");
             request(q,noOverwrite,queueSpec(noOverwrite));
             check(q.prepareNext()==null && state(q,noOverwrite).equals("failed") && Arrays.equals(Files.readAllBytes(untouched),new byte[]{1,2,3,4}),"refuse output overwrite");
             request(q,good,queueSpec(good));
@@ -349,6 +388,7 @@ public final class BridgeContract {
         }
         archiveTests(Paths.get(args[0]));
         mediaTests(Paths.get(args[0]));
+        startupTests();
         queueTests(Paths.get(args[0]).resolve("instance"),Paths.get(args[0]).resolve("example.mcpr"));
         System.out.println("bridge data checks: "+passed);
     }

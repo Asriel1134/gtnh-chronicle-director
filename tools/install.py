@@ -6,7 +6,7 @@ import re, shutil, sys, tempfile, zipfile
 from director import DirectorError, child
 
 PIN="00d7b2ef2f7c70ca2dc0d99028f7eaaeb2787076716406cc9f23d8502cb9bb09"
-NAME="GTNH-Chronicle-Director-1.0.0.jar"
+NAME="GTNH-Chronicle-Director-1.0.1.jar"
 
 def sha(path):
     h=hashlib.sha256()

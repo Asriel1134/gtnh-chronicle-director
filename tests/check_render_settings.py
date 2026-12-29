@@ -35,7 +35,7 @@ def main():
         src = root / 'src/main/java/cn/gtnh/chronicle/director/ReplayAdapter.java'
         test = root / 'tests/RenderSettingsContract.java'
         subprocess.run([str(javac), '-proc:none', '--release', '8', '-cp', cp,
-                        '-d', str(classes), str(src), str(test)], check=True)
+                        '-d', str(classes), str(src), str(src.with_name("StartupGate.java")), str(test)], check=True)
         subprocess.run([str(java), '-cp', os.pathsep.join([cp, str(classes)]),
                         'cn.gtnh.chronicle.director.RenderSettingsContract', str(folder), str(a.ffmpeg.resolve())], check=True)
         data = json.loads(subprocess.check_output([str(a.ffprobe.resolve()), '-v','error','-select_streams','v:0',

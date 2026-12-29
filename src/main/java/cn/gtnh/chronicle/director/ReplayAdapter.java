@@ -31,10 +31,6 @@ final class ReplayAdapter {
         void progress(int frames, int total);
     }
 
-    private static final Watch NOOP = new Watch() {
-        @Override public boolean cancelled() { return false; }
-        @Override public void progress(int frames, int total) { }
-    };
     // An unexpected render failure may leave upstream GL/timer state half-set.
     // Do not start another job after such an error; require a client restart.
     private static volatile boolean healthy = true;
@@ -53,60 +49,78 @@ final class ReplayAdapter {
         }
     }
 
+
     static boolean healthy() { return healthy; }
 
-    static void render(Path copy, String preset, Path output, Path ffmpeg,
-                       int width, int height, int fps, int mbps) throws Exception {
-        render(copy, preset, output, ffmpeg, width, height, fps, mbps, NOOP);
-    }
-
-    static void render(Path copy, String preset, Path output, Path ffmpeg,
-                       int width, int height, int fps, int mbps, Watch watch) throws Exception {
-        if (!healthy) throw new IOException("ReplayMod needs a client restart after an interrupted renderer failure");
-        if (active != null) throw new IOException("A render is already active");
-        if (watch == null) throw new IllegalArgumentException("watch required");
-        copy = copy.toAbsolutePath().normalize();
-        output = output.toAbsolutePath().normalize();
-        ffmpeg = ffmpeg.toAbsolutePath().normalize();
+    /**
+     * Opening returns immediately after establishing ReplayMod's asynchronous connection. Never
+     * drain the packet recording in the opening callback: GuiOpeningReplay must receive normal MC
+     * ticks so its network manager can process FML login and install the world and camera.
+     */
+    static Session open(Path copy, String preset, Path output, Path ffmpeg,
+                        int width, int height, int fps, int mbps, Watch watch) throws Exception {
+        if (!healthy || active != null) throw new IOException("Client not ready for another render");
         checkInputs(copy, preset, output, ffmpeg, width, height, fps, mbps);
         requireClientThread();
         checkCancel(watch);
-
-        final Class<?> replayModClass = cls(BASE + "replay.ReplayModReplay");
-        final Class<?> replayFileClass = cls(BASE + "replaystudio.replay.ReplayFile");
-        final Class<?> handlerClass = cls(BASE + "replay.ReplayHandler");
-        final Class<?> senderClass = cls(BASE + "replay.ReplaySender");
-        final Class<?> rendererClass = cls(BASE + "render.rendering.VideoRenderer");
-        final Class<?> timelineClass = cls(BASE + "replaystudio.pathing.path.Timeline");
-        final Object replayMod = replayModClass.getField("instance").get(null);
-        if (replayMod == null) throw new IOException("ReplayMod is not initialized");
-        final Method getHandler = replayModClass.getMethod("getReplayHandler");
-        if (invoke(getHandler, replayMod) != null) throw new IOException("A replay is already open; close it before rendering jobs");
-        final Object core = invoke(replayModClass.getMethod("getCore"), replayMod);
-        final Object mc = invoke(core.getClass().getMethod("getMinecraft"), core);
-        final Field world = field(mc.getClass(), "theWorld", "field_71441_e");
-        final Method integrated = method(mc.getClass(), new Class<?>[0], "isIntegratedServerRunning", "func_71387_A");
-        if (world.get(mc) != null || Boolean.TRUE.equals(invoke(integrated, mc))) {
-            throw new IOException("Exit the current world/server before rendering");
-        }
-        // A startup/connection/error screen is not the main menu. The outer
-        // gate also checks this, but enforce it here independently before opening.
-        final Object previousScreen = field(mc.getClass(), "currentScreen", "field_71462_r").get(mc);
-        if (!isMainMenu(previousScreen)) throw new IOException("Render jobs start from the main menu only");
-        final Method display = method(mc.getClass(), cls("net.minecraft.client.gui.GuiScreen"),
-                "displayGuiScreen", "func_147108_a");
-        final ClientSnapshot snapshot = new ClientSnapshot(mc);
-
-        final String[] compat = (String[]) invoke(rendererClass.getMethod("checkCompat"), null);
-        if (compat != null) throw new IOException("ReplayMod reports incompatible render settings; inspect the client");
-
-        Object replayFile = null;
-        Object ownedHandler = null;
-        Object renderer = null;
-        Exception pending = null;
-        boolean attemptedStart = false;
-        boolean rendererReturned = false;
+        Session session = new Session(output, ffmpeg, width, height, fps, mbps, watch);
         try {
+            session.open(copy, preset);
+            return session;
+        } catch (Exception e) {
+            throw session.close(e);
+        } catch (LinkageError e) {
+            throw session.close(new IOException("Replay API unavailable; restart the client", e));
+        }
+    }
+
+    static final class Session {
+        final Path output, ffmpeg;
+        final int width, height, fps, mbps;
+        final Watch watch;
+        final Class<?> replayModClass, replayFileClass, handlerClass, senderClass, rendererClass, timelineClass;
+        final Object replayMod, core, mc, previousScreen;
+        final Method getHandler, integrated, display;
+        final Field world, screen;
+        final ClientSnapshot snapshot;
+        Object replayFile, ownedHandler, timeline, renderer;
+        int expectedFrames, firstSource;
+        boolean attemptedStart, rendererReturned, closed;
+        final StartupGate gate = new StartupGate();
+
+        Session(Path output, Path ffmpeg, int width, int height, int fps, int mbps, Watch watch) throws Exception {
+            this.output=output; this.ffmpeg=ffmpeg; this.width=width; this.height=height;
+            this.fps=fps; this.mbps=mbps; this.watch=watch;
+            replayModClass = cls(BASE + "replay.ReplayModReplay");
+            replayFileClass = cls(BASE + "replaystudio.replay.ReplayFile");
+            handlerClass = cls(BASE + "replay.ReplayHandler");
+            senderClass = cls(BASE + "replay.ReplaySender");
+            rendererClass = cls(BASE + "render.rendering.VideoRenderer");
+            timelineClass = cls(BASE + "replaystudio.pathing.path.Timeline");
+            replayMod = replayModClass.getField("instance").get(null);
+            if (replayMod == null) throw new IOException("ReplayMod is not initialized");
+            getHandler = replayModClass.getMethod("getReplayHandler");
+            if (invoke(getHandler, replayMod) != null) throw new IOException("A replay is already open; close it before rendering jobs");
+            core = invoke(replayModClass.getMethod("getCore"), replayMod);
+            mc = invoke(core.getClass().getMethod("getMinecraft"), core);
+            world = field(mc.getClass(), "theWorld", "field_71441_e");
+            integrated = method(mc.getClass(), new Class<?>[0], "isIntegratedServerRunning", "func_71387_A");
+            if (world.get(mc) != null || Boolean.TRUE.equals(invoke(integrated, mc))) {
+                throw new IOException("Exit the current world/server before rendering");
+            }
+            // A startup/connection/error screen is not the main menu. The outer
+            // gate also checks this, but enforce it here independently before opening.
+            screen = field(mc.getClass(), "currentScreen", "field_71462_r");
+            previousScreen = screen.get(mc);
+            if (!isMainMenu(previousScreen)) throw new IOException("Render jobs start from the main menu only");
+            display = method(mc.getClass(), cls("net.minecraft.client.gui.GuiScreen"),
+                    "displayGuiScreen", "func_147108_a");
+            snapshot = new ClientSnapshot(mc);
+            final String[] compat = (String[]) invoke(rendererClass.getMethod("checkCompat"), null);
+            if (compat != null) throw new IOException("ReplayMod reports incompatible render settings; inspect the client");
+        }
+
+        void open(Path copy, String preset) throws Exception {
             // Explicit isolated cache, identical to ReplayMod.openReplay's
             // ZipReplayFile constructor, but no writes under replay_recordings.
             final Class<?> studio = cls(BASE + "replaystudio.Studio");
@@ -145,11 +159,11 @@ final class ReplayAdapter {
             Map<?, ?> timelines = (Map<?, ?>) invoke(replayFileClass.getMethod("getTimelines",
                     cls(BASE + "replaystudio.pathing.PathingRegistry")), replayFile, registry);
             if (!timelines.containsKey(preset)) throw new IOException("Named timeline preset is missing: " + preset);
-            Object timeline = timelines.get(preset);
-            int expectedFrames = validateTimeline(timelineClass, timeline, duration, fps, watch);
+            timeline = timelines.get(preset);
+            expectedFrames = validateTimeline(timelineClass, timeline, duration, fps, watch);
             checkCancel(watch);
 
-            // Native GUI render queue uses (checkCompatibility=true, async=false).
+            // Use the normal interactive viewer's (checkCompatibility=true, async=true).
             // Check again immediately before calling; the API would close an
             // already-open replay itself if called indiscriminately.
             if (invoke(getHandler, replayMod) != null || world.get(mc) != null || Boolean.TRUE.equals(invoke(integrated, mc))
@@ -159,7 +173,7 @@ final class ReplayAdapter {
             attemptedStart = true;
             try {
                 ownedHandler = invoke(replayModClass.getMethod("startReplay", replayFileClass, boolean.class, boolean.class),
-                        replayMod, replayFile, true, false);
+                        replayMod, replayFile, true, true);
             } catch (Exception e) {
                 // The upstream constructor opens its embedded network channel
                 // before assigning getReplayHandler(); a partial start is not
@@ -169,25 +183,42 @@ final class ReplayAdapter {
             }
             if (ownedHandler == null) throw new IOException("ReplayMod declined opening the staged replay");
             if (invoke(getHandler, replayMod) != ownedHandler) throw new IOException("Replay ownership was lost");
-            Object sender = invoke(handlerClass.getMethod("getReplaySender"), ownedHandler);
-            Method send = senderClass.getMethod("sendPacketsTill", int.class);
-            // Same synchronous world initialization as native GuiRenderQueue.
-            // Bound the scan to the archive duration and a reasonable startup
-            // budget. Most usable recordings load the world in under a second.
-            final int primeLimit = Math.min(duration, 120_000);
-            final long startNanos = System.nanoTime();
-            int replayMs = Math.min(1000, primeLimit);
-            Method camera = handlerClass.getMethod("getCameraEntity");
-            while (world.get(mc) == null || invoke(camera, ownedHandler) == null) {
-                checkCancel(watch);
-                invoke(send, sender, replayMs);
-                if (world.get(mc) != null && invoke(camera, ownedHandler) != null) break;
-                if (replayMs >= primeLimit || System.nanoTime() - startNanos > 120_000_000_000L) {
-                    throw new IOException("Replay did not load a world/player in the startup window");
-                }
-                replayMs = Math.min(replayMs + 1000, primeLimit);
-            }
+            Class<?> property = cls(BASE + "replaystudio.pathing.property.Property");
+            Object time = invoke(timelineClass.getMethod("getProperty", String.class), timeline, "timestamp");
+            firstSource = ((Number)value(timelineClass.getMethod("getValue", property, long.class), timeline, time, 0L)).intValue();
+            gate.opened(System.nanoTime());
+        }
+
+        // Called once per genuine END render frame (also runs while replay time is paused).
+        // It returns to Minecraft immediately if the native loader still needs more ticks.
+        boolean ready() throws Exception {
+            requireClientThread();
             checkCancel(watch);
+            if (invoke(getHandler, replayMod) != ownedHandler || Boolean.TRUE.equals(invoke(integrated, mc))) {
+                throw new IOException("Owned replay was closed or changed during startup");
+            }
+            Object gui = screen.get(mc);
+            // A menu or other non-loading screen belongs to the player; never dismiss it to render.
+            String name = gui == null ? "" : gui.getClass().getName();
+            boolean loading = name.equals(BASE + "replay.gui.screen.GuiOpeningReplay")
+                    || name.equals("net.minecraft.client.gui.GuiDownloadTerrain");
+            if (gui != null && !loading) throw new IOException("Owned replay startup was interrupted by another screen");
+            return gate.ready(System.nanoTime(), world.get(mc) != null,
+                    invoke(handlerClass.getMethod("getCameraEntity"), ownedHandler) != null, loading);
+        }
+
+        void renderReady() throws Exception {
+            requireClientThread();
+            checkCancel(watch);
+            if (!gate.started() || invoke(getHandler,replayMod)!=ownedHandler || world.get(mc)==null
+                    || invoke(handlerClass.getMethod("getCameraEntity"),ownedHandler)==null)
+                throw new IOException("Owned replay world or camera no longer ready");
+            Object sender=invoke(handlerClass.getMethod("getReplaySender"),ownedHandler);
+            // Same hand-off as AbstractTimelinePlayer.start, after normal async login. Once sync,
+            // currentTimeStamp reports the actual last dispatched packet rather than a wall clock.
+            invoke(senderClass.getMethod("setSyncModeAndWait"),sender);
+            int primed=((Number)invoke(senderClass.getMethod("currentTimeStamp"),sender)).intValue();
+            StartupGate.checkPreroll(primed,firstSource);
             final Class<?> settingsClass = cls(BASE + "render.RenderSettings");
             final Object settings = createSettings(settingsClass, output, ffmpeg, width, height, fps, mbps);
             try {
@@ -239,9 +270,12 @@ final class ReplayAdapter {
                 throw new IOException("No usable MP4 was written");
             }
             watch.progress(done, total);
-        } catch (Exception e) {
-            pending = e;
-        } finally {
+        }
+
+        /** Close at most once. Never end a replacement replay or return a player to the menu. */
+        Exception close(Exception pending) {
+            if (closed) return pending;
+            closed=true;
             active = null;
             // Best-effort cancellation/encoder cleanup of our own renderer on
             // unexpected failure. If the process remains alive, no next job.
@@ -253,38 +287,29 @@ final class ReplayAdapter {
                     if (encoder != null && encoder.isAlive()) encoder.destroy();
                 } catch (Exception e) { pending = append(pending, e); }
             }
+            boolean restore = false;
             try {
                 Object current = invoke(getHandler, replayMod);
                 if (ownedHandler != null && current == ownedHandler) {
+                    restore = true;
                     invoke(handlerClass.getMethod("endReplay"), ownedHandler);
+                    if (invoke(getHandler,replayMod)!=null || world.get(mc)!=null || Boolean.TRUE.equals(invoke(integrated,mc))) {
+                        healthy=false;
+                        pending=append(pending,new IOException("Replay cleanup incomplete; restart the client"));
+                    } else {
+                        invoke(display,mc,previousScreen);
+                    }
                 } else if (ownedHandler == null && replayFile != null && current == null) {
-                    // Start may have thrown during constructor side effects.
-                    // The archive is still ours; close it, never stop an
-                    // unrelated handler discovered in the client.
                     invoke(replayFileClass.getMethod("close"), replayFile);
+                    if (attemptedStart) healthy=false;
                 }
-                if (attemptedStart && invoke(getHandler, replayMod) != null) {
-                    healthy = false;
-                    pending = append(pending, new IOException("Replay cleanup incomplete; restart the client"));
-                }
-                if (world.get(mc) != null || Boolean.TRUE.equals(invoke(integrated, mc))) {
-                    healthy = false;
-                    pending = append(pending, new IOException("A replay world remains loaded; restart the client"));
-                }
-                if (attemptedStart && world.get(mc) == null && !Boolean.TRUE.equals(invoke(integrated, mc))
-                        && invoke(getHandler, replayMod) == null) {
-                    // endReplay normally displays null -> native main menu. A
-                    // custom menu was present before the replay; restore it.
-                    invoke(display, mc, previousScreen);
-                }
-            } catch (Exception e) {
-                healthy = false;
-                pending = append(pending, e);
+            } catch (Exception | LinkageError e) {
+                healthy=false; pending=append(pending,new IOException("Replay cleanup incomplete; restart the client",e));
             }
-            try { snapshot.restore(); }
-            catch (Exception e) { healthy = false; pending = append(pending, e); }
+            if (restore) try { snapshot.restore(); }
+            catch (Exception e) { healthy=false;pending=append(pending,e); }
+            return pending;
         }
-        if (pending != null) throw pending;
     }
 
     /** Called from the busy branch of FML ClientTickEvent, never a worker. */

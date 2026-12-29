@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--release-jar", type=pathlib.Path, help="Use existing production mod JAR; compile fixtures only")
     parser.add_argument("runtimes", nargs="*", help="Additional Java executable paths")
     args = parser.parse_args()
-    sources = [JAVA / f"{name}.java" for name in ("Json", "JobSpec", "Archive", "Media", "DirectorQueue")]
+    sources = [JAVA / f"{name}.java" for name in ("Json", "JobSpec", "Archive", "Media", "DirectorQueue", "StartupGate", "FrameDriver")]
     cp = []
     if args.release_jar:
         release = args.release_jar.resolve(strict=True)

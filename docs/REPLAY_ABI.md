@@ -4,12 +4,12 @@
 
 ## 实际游戏渲染路径
 
-以下方法签名及调用次序通过对上述**实际发布 JAR**执行 `javap -p -c` 核验，不依赖同名新版本文档或未经验证的接口猜测。主要参照该版本自身的 `com.replaymod.render.gui.GuiRenderQueue.processMultipleReplays` / `processQueue`。
+以下方法签名及调用次序通过对上述**实际发布 JAR**执行 `javap -p -c` 核验，不依赖同名新版本文档或未经验证的接口猜测。1.0.1 启动阶段改用该版本交互式回放入口；编码参数另参照其 `com.replaymod.render.gui.GuiRenderQueue.processMultipleReplays` / `processQueue`。
 
 1. 只在玩家主动启动、且 Minecraft 客户端处于空闲主菜单时，在游戏线程执行；校验 `MCVer.isOnMainThread()`，拒绝活跃世界、集成服务器、已有回放、非主菜单界面。
 2. 正版 `ReplayMod.openReplay(Path)` 内部会建立 `ZipReplayFile(Studio, File, File, File)`。Director 同样调用这一构造器，但输入、保存目标和缓存都放在受控的独立工作副本目录。原 `.mcpr` 从不传给 ReplayMod。预检 `ReplayFile.getModInfo()` 与 `ModCompat.ModInfoDifference`，不自动忽略缺失或不同版本游戏模组。
 3. 使用本版真实 `ReplayFile.getTimelines(PathingRegistry)` 和 `SPTimeline` 注册表读取指定命名预设（或队列在副本中生成的完整时间轨、摄像机轨）。时间轨必须从 `0ms` 开始、递增；回放源时间从不倒退。轨道更新后，逐个输出帧按 ReplayStudio 实际 `Timeline.getValue(Property,long)` 验证插值值，拒绝不存在、非有限或越界值；游戏内摄像机仍由原回放模组驱动，而不是另写播放器。
-4. `ReplayModReplay.startReplay(ReplayFile,true,false)`：保持本版原生兼容检查，关闭异步发送；通过 `ReplaySender.sendPacketsTill(int)` 载入本地回放的世界及摄像机。使用本版内建离线 `EmbeddedChannel`。`ReplayHandler.setup()` 里名称看似连接 Realms 的 FML 调用 `connectToRealmsServer(null,0)` 在 Forge 1614 实际字节码中只创建一个 `CountDownLatch`，不是远端连接。Director 自身无网络监听或远端服务器访问逻辑。
+4. `ReplayModReplay.startReplay(ReplayFile,true,true)`：保持兼容检查，使用与手动打开录像相同的异步启动模式，立即把控制权交还给真实游戏循环。`GuiOpeningReplay.updateScreen`（SRG `func_146269_k`）在普通 tick 中排空嵌入式 NetworkManager，允许 Forge/FML 实际创建世界。Director 在后续真实渲染帧检查是否仍为本作业的 handler、世界与原生 camera 均非空且载入界面已退出；最多等待 120 秒真实时间，可取消，不再在一次 tick 内同步快进回放。就绪后先分离待开工作业（防止原生渲染循环重入），再以 `ReplaySender.setSyncModeAndWait()` 交接给原生确定性时间轴。若渲染预热会倒带至初始载入阶段，会明确提示向后调整镜头起点。使用回放模组的本地 EmbeddedChannel，Director 不连接远程服务器。
 5. `RenderSettings(RenderMethod,EncodingPreset,int,int,int,int,File,boolean,boolean,boolean,boolean,ReadableColor,int,int,boolean,boolean,boolean,AntiAliasing,String,String,boolean)`：选择 `DEFAULT`、`MP4_CUSTOM`，尺寸、FPS、码率以任务为准，禁用姓名标签和 yaw/pitch/roll 稳定化；保留镜头三轴实际旋转。使用当前客户端的着色器与资源包。没有替代渲染器，也不承诺跨驱动/着色器的像素级一致。
 6. `new VideoRenderer(settings,handler,timeline).renderVideo()` 在 Minecraft 主线程执行真实世界重放、GL 帧捕获及 FFmpeg 写入。该版本 `VideoRenderer.setup()` 按活动轨道最后时间乘 FPS/1000（取整）确定帧数。原生渲染界面仍可使用。`FFmpegWriter` 的固定参数模板以实际 `ProcessBuilder(argv)` 运行，不使用 shell；命令及参数不由任务提供，使用本地 FFmpeg、H.264/libx264、yuv420p、MP4、无音轨。当前是显卡驱动游戏画面 + CPU 编码；并不宣称 NVENC/AMF 硬编。`-i pipe:0` 通过标准输入接收真实 BGRA 帧，`-protocol_whitelist file,pipe` 防止额外输入协议，`-n` 不覆盖输出。
 7. `renderVideo` 返回值、`getFramesDone()` / `getTotalFrames()` 以及 `FFmpegWriter.process.exitValue()` 均检查；外层队列另用 FFprobe 验证成片视频轨、编码、尺寸、时长与帧数。只有通过后才发布到成片目录。

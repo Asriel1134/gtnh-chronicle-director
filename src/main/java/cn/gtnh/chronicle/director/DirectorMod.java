@@ -16,7 +16,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-@Mod(modid="chronicle_director",name="GTNH Chronicle Director",version="1.0.0",acceptedMinecraftVersions="[1.7.10]",acceptableRemoteVersions="*")
+@Mod(modid="chronicle_director",name="GTNH Chronicle Director",version="1.0.1",acceptedMinecraftVersions="[1.7.10]",acceptableRemoteVersions="*")
 public final class DirectorMod {
     private static final String PIN="00d7b2ef2f7c70ca2dc0d99028f7eaaeb2787076716406cc9f23d8502cb9bb09";
     private ScheduledExecutorService disk,pulse;
@@ -27,6 +27,8 @@ public final class DirectorMod {
     private volatile int frames,total; private volatile boolean cancelActive; private long progressAt;
     private long heartbeat;private volatile boolean failedInit;
     private Object mc;private Field world,screen;
+    // Game-thread-owned; clear before renderVideo drives nested ticks.
+    private final FrameDriver frameDriver=new FrameDriver();
 
     @Mod.EventHandler public void init(FMLInitializationEvent e){
         if(e.getSide()!=Side.CLIENT)return;
@@ -56,7 +58,7 @@ public final class DirectorMod {
         if(!compatible)return;
         if(active.get()){
             DirectorQueue.Ticket t=ready;
-            if(t!=null&&"rendering".equals(activity)){
+            if(t!=null&&("rendering".equals(activity)||"opening".equals(activity))){
                 cancelActive=queue.cancelled(t.spec.id);long now=System.currentTimeMillis();
                 if(total>0&&now-progressAt>=1500){queue.info(t.spec.id,"rendering",cancelActive?"已请求取消；等待游戏渲染循环。":"正在游戏内渲染。",Json.obj("framesDone",frames,"framesTotal",total,"durationMs",t.duration));progressAt=now;}
             }return;
@@ -73,8 +75,8 @@ public final class DirectorMod {
     }
     private synchronized void report(boolean force)throws IOException{
         DirectorQueue queue=q;long now=System.currentTimeMillis();if(queue==null||(!force&&now-heartbeat<5000))return;
-        String state=!compatible?"unavailable":active.get()?"rendering":!queue.armed()?"paused":!mainMenu?"waiting_menu":activity;
-        DirectorQueue.write(queue.root.resolve("client.json"),Json.obj("schema",1,"version","1.0.0","state",state,"updatedMs",now,"compatible",compatible,"message",error));heartbeat=now;
+        String state=!compatible?"unavailable":active.get()?("opening".equals(activity)?"opening":"rendering"):!queue.armed()?"paused":!mainMenu?"waiting_menu":activity;
+        DirectorQueue.write(queue.root.resolve("client.json"),Json.obj("schema",1,"version","1.0.1","state",state,"updatedMs",now,"compatible",compatible,"message",error));heartbeat=now;
     }
     private boolean atMenu()throws IllegalAccessException{
         if(world.get(mc)!=null)return false;Object gui=screen.get(mc);if(gui==null)return false;
@@ -90,23 +92,31 @@ public final class DirectorMod {
         try{mainMenu=atMenu();}catch(IllegalAccessException ex){mainMenu=false;return;}
         DirectorQueue queue=q;DirectorQueue.Ticket t=ready;
         if(queue==null||!compatible||!mainMenu||t==null||!active.compareAndSet(false,true))return;
-        boolean queuedFinish=false;
+        boolean handedOff=false;
         try{
             if(!queue.start(t)){if(queue.cancelled(t.spec.id)||!Files.exists(queue.running.resolve(t.spec.id+".json"),LinkOption.NOFOLLOW_LINKS))ready=null;return;}
             // Repeat after the ready handshake. Only the render thread can ever call the replay adapter.
             if(!atMenu())throw new IOException("当前不是空闲主菜单，未打开回放");
-            frames=0;total=0;cancelActive=false;activity="rendering";
-            ReplayAdapter.render(t.copy,t.preset,t.film,t.media,t.spec.width,t.spec.height,t.spec.fps,t.spec.mbps,new ReplayAdapter.Watch(){
+            frames=0;total=0;cancelActive=false;activity="opening";
+            final ReplayAdapter.Session session=ReplayAdapter.open(t.copy,t.preset,t.film,t.media,t.spec.width,t.spec.height,t.spec.fps,t.spec.mbps,new ReplayAdapter.Watch(){
                 public boolean cancelled(){return cancelActive;}
                 public void progress(int done,int size){frames=done;total=size;}
             });
-            finish(queue,t,null);queuedFinish=true;
+            frameDriver.open(new FrameDriver.Job(){
+                public boolean ready()throws Exception{return session.ready();}
+                public void render()throws Exception{activity="rendering";t.stage="渲染镜头";session.renderReady();}
+                public void finish(Exception failure){DirectorMod.this.finish(queue,t,session.close(failure));}
+            });
+            handedOff=true;
         }catch(Exception ex){
             if(ex instanceof ReflectiveOperationException){compatible=false;error="当前客户端缺少已核验的 ReplayMod 或游戏接口。请核对实例；后续任务仍在排队。";}
-            finish(queue,t,ex);queuedFinish=true;
+            finish(queue,t,ex);handedOff=true;
         }
-        catch(LinkageError ex){compatible=false;error="游戏模组依赖不兼容；后续队列已保留，请检查实例并重启。";finish(queue,t,new IOException("回放模组接口不兼容，未发布镜头"));queuedFinish=true;}
-        finally{if(!queuedFinish)active.set(false);}
+        catch(LinkageError ex){compatible=false;error="游戏模组依赖不兼容；后续队列已保留，请检查实例并重启。";finish(queue,t,new IOException("回放模组接口不兼容，未发布镜头"));handedOff=true;}
+        finally{if(!handedOff)active.set(false);}
+    }
+    @SubscribeEvent public void frame(TickEvent.RenderTickEvent event) {
+        if(event.phase==TickEvent.Phase.END && !failedInit)frameDriver.step();
     }
     private void finish(final DirectorQueue queue,final DirectorQueue.Ticket t,final Exception failure){
         disk.execute(()->{

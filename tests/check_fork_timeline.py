@@ -33,7 +33,7 @@ def main():
         p.error("Set JAVA_HOME to a JDK 17 or 25")
     cp = [args.replaymod.resolve(strict=True), *(d.resolve(strict=True) for d in args.dependency)]
     home = ROOT / "src/main/java/cn/gtnh/chronicle/director"
-    sources = [home/"Json.java",home/"JobSpec.java",home/"Archive.java",home/"ReplayAdapter.java"]
+    sources = [home/"Json.java",home/"JobSpec.java",home/"Archive.java",home/"ReplayAdapter.java",home/"StartupGate.java"]
     if args.release_jar:
         release = args.release_jar.resolve(strict=True)
         print(f"Testing existing release binary SHA-256: {hashlib.sha256(release.read_bytes()).hexdigest()}", flush=True)

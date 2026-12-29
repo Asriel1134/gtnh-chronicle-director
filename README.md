@@ -2,7 +2,7 @@
 
 Local ReplayMod camera, render queue, preview and editing companion for GT New Horizons 2.9.3. It drives the real game renderer and requires the supported ReplayMod fork and local FFmpeg; it is not a headless Minecraft renderer.
 
-- Current source baseline: **1.0.0**
+- Current source baseline: **1.0.1**
 - [中文使用说明](README.zh-CN.md) · [Build instructions](BUILD.md) · [Camera](docs/CAMERA.md) · [Batch workflow](docs/BATCH.md) · [Validation](docs/CLOUD-VALIDATION.md)
 - Companion event recorder: [GTNH Chronicle](https://github.com/Asriel1134/gtnh-chronicle).
 
